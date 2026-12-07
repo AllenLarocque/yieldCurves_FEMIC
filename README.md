@@ -105,22 +105,27 @@ cohorts at each classification, so a stand's unit follows succession and regener
 | `curveID` | `<unit>\|<BEC>_<speciesCombo>\|<si>` | `40\|BWBS_AT+SW\|M` |
 
 and NA in both where `leadingSpecies` is NA. Rows, order and other columns are unchanged;
-`cohortData` and `pixelGroupMap` are not modified.
+`cohortData` and `pixelGroupMap` are not modified. An empty inventory comes back empty, with
+character `stratum` and `curveID`.
 
-- **BEC zone**: VRI `BEC_ZONE_CODE` of the polygon containing the cell's centre. Cells in no VRI
-  polygon (or with a blank code) take the most common BEC zone among the current pixels of the
-  unit (ties: first alphabetically), with a message giving their number (repeated only when the
-  number changes).
+- **BEC zone**: VRI `BEC_ZONE_CODE` of the polygon with the largest overlap with the cell (see
+  below). Cells with no VRI polygon (or a blank code) take the most common BEC zone of the unit's
+  site layer (all cells with a zone; ties: first alphabetically; computed once, when the classifier
+  is made), with a message giving their number (repeated only when the number changes).
 - **speciesCombo** (`femicStratum()`): the cohorts' B is summed by VRI species (via the
   crosswalk); the leading species is the one with the most B (ties: first VRI code). When neither
   conifers nor broadleaves hold 75 % or more of the stand's B (treed-mixed), the second species
   by B is appended: `AT+SW`. Stands with no B get NA.
 - **Site-index level** (`femicSiLevel()`), recomputed at each call over the current pixels of
-  each `<BEC>_<speciesCombo>` stratum: L at or below the 35th percentile of VRI `SITE_INDEX`, M at
-  or below the 65th, H above (FEMIC's bands 5–35, 35–65, 65–95 % with open outer bands);
-  percentiles by `stats::quantile(type = 7)`. Pixels with no site index (NA, or 0 in the VRI)
-  take the stratum's median. A stratum whose pixels all lack site index, or all have the same
-  (e.g. a stratum of one pixel), is M.
+  each `<BEC>_<speciesCombo>` stratum, as FEMIC's `assign_si_levels_from_stratum_quantiles`
+  (femic `tsa.py`): the cut points are the 35th and 65th percentiles of the stratum's known VRI
+  `SITE_INDEX` values, by linear interpolation (`stats::quantile(type = 7)`, the default of
+  pandas, which FEMIC uses). The bands are applied in turn with inclusive bounds, each
+  overwriting the one before: L for SI ≤ q35, M for q35 ≤ SI ≤ q65, H for SI ≥ q65. A value
+  exactly on a cut point therefore takes the higher level, and a stratum whose values are all
+  equal (e.g. one pixel, or one VRI polygon) is H, as in FEMIC. Pixels with no site index (NA,
+  or 0 in the VRI) are M and do not enter the percentiles; a stratum with no site index at all is
+  M. (FEMIC gives stands without a site index no level; M is the choice here.)
 
 Strata that are not among the unit's AUs (e.g. `BWBS_BL`) keep their curveID; the curve is found by
 the fallback rule above.
@@ -143,9 +148,16 @@ environment.
 
 `femicSiteLayers(pixelGroupMap)` reads `WHSE_FOREST_VEGETATION.VEG_COMP_LYR_R1_POLY` from the BC
 WFS with `bcdata` (polygons intersecting the raster's extent, columns `BEC_ZONE_CODE` and
-`SITE_INDEX` only, via `bcdata::select()`), as `timberSupply::bcLayer()` does, and rasterises them
-to the raster's cells (`terra::rasterize`, cell centres). The result (a BEC zone and site index per
-cell) is cached with `reproducible::Cache` in the simulation's cache path, keyed on the raster's
+`SITE_INDEX` only, via `bcdata::select()`; `bcdata` 0.5.3 or later, as 0.5.2 builds an `INTERSECTS`
+filter the WFS rejects), as `timberSupply::bcLayer()` does. The area of interest is the raster's
+extent with its edges densified before it is projected to BC Albers, so that the projected polygon
+does not cut off edge cells. Each cell takes the polygon with the **largest overlap**: the polygons
+are rasterised on a grid 5 times finer in each direction (`terra::disagg`, 25 sub-cells per cell,
+by sub-cell centre), and the cell takes the polygon covering most of its sub-cells
+(`terra::aggregate(fun = "modal")` on the polygon's row; sub-cells in no polygon are left out, so a
+partly covered cell takes the polygon covering it; ties go to the polygon listed first). The BEC
+zone and the site index both come from that polygon (not a modal value of each), so they always
+belong together. The result (a BEC zone and site index per cell) is cached with `reproducible::Cache` in the simulation's cache path, keyed on the raster's
 geometry (CRS, extent, dimensions) and not on its values. VRI polygons already at hand (e.g. a local
 copy) can be given as the input `femicSitePolygons` instead.
 

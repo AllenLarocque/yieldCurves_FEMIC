@@ -34,14 +34,14 @@ test_that("classifier: levels are computed per stratum over the current pixels",
   expect_identical(res2$curveID[1:2], c("40|BWBS_AT|L", "40|BWBS_AT|H"))
 })
 
-test_that("classifier: NA site index takes the stratum median; all NA is M", {
+test_that("classifier: NA site index is M; cut points from known values; all NA is M", {
   r <- lineRaster(1:8)
   cd <- data.table(pixelGroup = 1:8, speciesCode = factor(rep(c("Popu_tre", "Pinu_con"), c(5, 3))),
                    age = 40L, B = 5000L)
   site <- list(bec = rep("SBS", 8), siteIndex = c(10, 12, 14, 16, NA, NA, NA, NA))
   f <- makeFemicClassifier(site, moduleCrosswalk(), "40")
   res <- expectMeetsClassifierContract(f, toyInventory(cd, r), cd, r)
-  # AT: 10,12,14,16,13 (median) -> cut points 12.4 / 13.6: L L M H M
+  # AT: cut points of 10,12,14,16 are 12.1 / 13.9: L L H H, and the NA pixel M
   expect_identical(res$curveID[1:5], paste0("40|SBS_AT|", c("L", "L", "H", "H", "M")))
   expect_identical(res$curveID[6:8], rep("40|SBS_PL|M", 3))
 })
@@ -53,8 +53,8 @@ test_that("classifier: pixels without a BEC zone take the most common zone, with
   f <- makeFemicClassifier(site, moduleCrosswalk(), "40")
   inv <- toyInventory(cd, r)
   expect_message(res <- f(inv, cd, r), "1 pixel\\(s\\) have no VRI BEC zone.*BWBS")
-  expect_match(res$curveID[4L], "^40\\|BWBS_PL\\|[LMH]$")
-  expect_identical(res$curveID[4L], res$curveID[1L])  # NA site index -> stratum median
+  expect_identical(res$curveID[4L], "40|BWBS_PL|M")  # no site index: M
+  expect_identical(res$curveID[1L], "40|BWBS_PL|H")  # all other SI 15: on both cut points, H
   expect_silent(f(inv, cd, r))  # reported once while the count is unchanged
   expectMeetsClassifierContract(f, inv, cd, r)
 })
@@ -70,8 +70,8 @@ test_that("classifier: NA keys where there is no leading species; contract holds
   res <- expectMeetsClassifierContract(f, inv, cd, r)
   expect_identical(res$pixelIndex, c(1L, 2L, 3L, 5L))
   expect_true(is.na(res$curveID[3L]) && is.na(res$stratum[3L]))
-  # a stratum of one pixel (BWBS_PL) is M
-  expect_identical(res$curveID[c(1, 2, 4)], c("40|BWBS_AT+SW|L", "40|BWBS_AT+SW|H", "40|BWBS_PL|M"))
+  # a stratum of one pixel (BWBS_PL) is on both cut points: H, as FEMIC
+  expect_identical(res$curveID[c(1, 2, 4)], c("40|BWBS_AT+SW|L", "40|BWBS_AT+SW|H", "40|BWBS_PL|H"))
 })
 
 test_that("classifier: a species missing from the crosswalk stops, naming it", {
@@ -88,7 +88,7 @@ test_that("classifier: its environment holds only its data and helpers, parent g
   e <- environment(f)
   expect_identical(parent.env(e), globalenv())
   expect_setequal(ls(e, all.names = TRUE),
-                  c("bec", "siteIndex", "crosswalk", "unit", "becFilledReported",
+                  c("bec", "siteIndex", "crosswalk", "unit", "becDefault", "becFilledReported",
                     "femicStratum", "femicSiLevel", "checkCrosswalkCovers"))
   for (h in c("femicStratum", "femicSiLevel", "checkCrosswalkCovers"))
     expect_identical(environment(get(h, envir = e)), e)
@@ -100,9 +100,42 @@ test_that("classifier: its environment holds only its data and helpers, parent g
   expect_error(f(toyInventory(cd, r), cd, r), "another raster")
 })
 
-test_that("femicSiLevel: bands", {
+test_that("femicSiLevel: FEMIC's bands", {
   expect_identical(femicSiLevel(10:20), rep(c("L", "M", "H"), c(4, 3, 4)))
   expect_identical(femicSiLevel(c(NA, NA)), c("M", "M"))
-  expect_identical(femicSiLevel(c(5, 5, 5)), c("M", "M", "M"))  # no spread: M
-  expect_identical(femicSiLevel(7), "M")
+  # NA pixels are M and do not move the cut points (those of 10, 12, 14, 16)
+  expect_identical(femicSiLevel(c(10, 12, 14, 16, NA, NA, NA)), c("L", "L", "H", "H", "M", "M", "M"))
+  # 1:21: cut points exactly 8 and 14; a value on a cut point takes the higher level
+  lv <- femicSiLevel(1:21)
+  expect_identical(lv[c(7, 8, 13, 14, 15)], c("L", "M", "M", "H", "H"))
+  expect_identical(lv, rep(c("L", "M", "H"), c(7, 6, 8)))
+  # all equal: on both cut points, H (as FEMIC)
+  expect_identical(femicSiLevel(c(5, 5, 5)), c("H", "H", "H"))
+  expect_identical(femicSiLevel(7), "H")
+})
+
+test_that("classifier: missing BEC takes the site layer's most common zone, not the stands'", {
+  # only cells 4 and 5 carry stands; cell 5 has no BEC; the site layer's mode is SBS
+  r <- lineRaster(c(NA, NA, NA, 1, 2))
+  cd <- data.table(pixelGroup = 1:2, speciesCode = factor("Pinu_con"), age = 40L, B = 5000L)
+  site <- list(bec = c("SBS", "SBS", "SBS", "BWBS", NA), siteIndex = c(1, 2, 3, 15, 15))
+  f <- makeFemicClassifier(site, moduleCrosswalk(), "40")
+  expect_message(res <- f(toyInventory(cd, r), cd, r), "1 pixel.*SBS")
+  expect_identical(res$curveID, c("40|BWBS_PL|H", "40|SBS_PL|H"))
+  # no current stand has a zone: still classified from the site layer
+  r2 <- lineRaster(c(NA, 1, 2))
+  f2 <- makeFemicClassifier(list(bec = c("BWBS", NA, NA), siteIndex = c(10, 12, 14)),
+                            moduleCrosswalk(), "40")
+  res2 <- suppressMessages(expectMeetsClassifierContract(f2, toyInventory(cd, r2), cd, r2))
+  expect_identical(res2$stratum, c("BWBS_PL|L", "BWBS_PL|H"))
+})
+
+test_that("classifier: an empty inventory comes back typed (character keys)", {
+  r <- lineRaster(c(NA_integer_, NA_integer_))
+  cd <- data.table(pixelGroup = 1L, speciesCode = factor("Pinu_con"), age = 40L, B = 5000L)
+  f <- makeFemicClassifier(list(bec = c("BWBS", "BWBS"), siteIndex = c(10, 12)), moduleCrosswalk(), "40")
+  inv <- toyInventory(cd, r)
+  expect_identical(nrow(inv), 0L)
+  res <- expectMeetsClassifierContract(f, inv, cd, r)
+  expect_identical(nrow(res), 0L)
 })

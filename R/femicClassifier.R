@@ -78,19 +78,28 @@ femicStratum <- function(cohortData, crosswalk) {
   out[]
 }
 
-# Site-index level of each value of `si` (one stratum's current pixels): L at or
-# below the 35th percentile, M at or below the 65th, H above (FEMIC's bands 5-35,
-# 35-65, 65-95 % with open outer bands). Percentiles by stats::quantile(type = 7),
-# over pixels (not area-weighted VRI polygons, as FEMIC). NA values take the median
-# of the others. When all are NA, or all equal (e.g. a stratum of one pixel), every
-# pixel is M (the bands cannot rank them).
+# Site-index level of each value of `si` (one stratum's current pixels), as FEMIC's
+# assign_si_levels_from_stratum_quantiles (femic tsa.py): the cut points are the 35th
+# and 65th percentiles of the stratum's non-NA site indexes, by linear interpolation
+# (stats::quantile type 7, the default of pandas' describe()/quantile()). The bands
+# are applied in turn with inclusive bounds, later ones overwriting: L for x <= q35,
+# M for q35 <= x <= q65, H for x >= q65; so a value exactly on a cut point takes the
+# higher level, and a stratum whose values are all equal is H. Pixels with no site
+# index (NA) are M; a stratum with no site index at all is M. Percentiles are over
+# pixels (FEMIC's are over VRI stands, each stand counting once).
 femicSiLevel <- function(si) {
   si <- as.numeric(si)
-  if (all(is.na(si))) return(rep("M", length(si)))
-  si[is.na(si)] <- stats::median(si, na.rm = TRUE)
-  if (all(si == si[1L])) return(rep("M", length(si)))
-  q <- stats::quantile(si, c(0.35, 0.65), type = 7, names = FALSE)
-  ifelse(si <= q[1L], "L", ifelse(si <= q[2L], "M", "H"))
+  lvl <- rep("M", length(si))
+  ok <- !is.na(si)
+  if (!any(ok)) return(lvl)
+  q <- stats::quantile(si[ok], c(0.35, 0.65), type = 7, names = FALSE)
+  x <- si[ok]
+  l <- rep(NA_character_, length(x))
+  l[x <= q[1L]] <- "L"
+  l[x >= q[1L] & x <= q[2L]] <- "M"
+  l[x >= q[2L]] <- "H"
+  lvl[ok] <- l
+  lvl
 }
 
 # makeFemicClassifier(site, crosswalk, unit): a standClassifier for
@@ -100,8 +109,9 @@ femicSiLevel <- function(si) {
 # BEC and site index from `site` (femicSiteLayers()) at the pixel, speciesCombo from
 # femicStratum() of its pixel group, si level by femicSiLevel() over the current
 # pixels of each <BEC>_<speciesCombo> stratum. Pixels with no BEC zone (no VRI
-# polygon) take the most common BEC zone of the current pixels, with a message
-# giving their number (when it changes). Pixels without a leading species get NA.
+# polygon) take the most common BEC zone of the unit's site layer (all cells with a
+# zone; ties: first alphabetically; computed once here), with a message giving their
+# number (when it changes). Pixels without a leading species get NA.
 #
 # The function's environment is a new environment whose parent is the global
 # environment, holding the site vectors, crosswalk, unit and copies of the helpers it
@@ -122,6 +132,8 @@ makeFemicClassifier <- function(site, crosswalk, unit) {
   env$siteIndex <- as.numeric(site$siteIndex)
   env$crosswalk <- crosswalk
   env$unit <- as.character(unit)
+  tab <- table(env$bec[!is.na(env$bec)])
+  env$becDefault <- names(tab)[tab == max(tab)][1L]  # names are sorted: ties go to the first
   env$becFilledReported <- NA_integer_
   for (h in c("femicStratum", "femicSiLevel", "checkCrosswalkCovers")) {
     fn <- get(h, mode = "function")
@@ -146,15 +158,10 @@ makeFemicClassifier <- function(site, crosswalk, unit) {
     b <- bec[px]
     fill <- has & is.na(b)
     if (any(fill)) {
-      known <- b[has & !is.na(b)]
-      if (!length(known))
-        stop("yieldCurves_FEMIC classifier: no current pixel has a VRI BEC zone")
-      tab <- table(known)
-      top <- names(tab)[tab == max(tab)][1L]  # ties: first zone alphabetically
-      b[fill] <- top
+      b[fill] <- becDefault
       if (!identical(becFilledReported, sum(fill))) {
         message("yieldCurves_FEMIC: ", sum(fill), " pixel(s) have no VRI BEC zone; ",
-                "given the unit's most common zone among the current pixels, ", top)
+                "given the unit's most common zone in the VRI site layer, ", becDefault)
         becFilledReported <<- sum(fill)
       }
     }
@@ -165,8 +172,9 @@ makeFemicClassifier <- function(site, crosswalk, unit) {
       i <- which(s == k)
       lvl[i] <- femicSiLevel(si[i])
     }
-    inv[, stratum := ifelse(has, paste0(s, "|", lvl), NA_character_)]
-    inv[, curveID := ifelse(has, paste0(unit, "|", s, "|", lvl), NA_character_)]
+    # as.character: ifelse() on zero rows gives logical(0), and the keys must be character
+    inv[, stratum := as.character(ifelse(has, paste0(s, "|", lvl), NA_character_))]
+    inv[, curveID := as.character(ifelse(has, paste0(unit, "|", s, "|", lvl), NA_character_))]
     inv[]
   }
   environment(classifier) <- env

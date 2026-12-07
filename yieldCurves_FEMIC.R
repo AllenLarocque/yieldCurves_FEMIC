@@ -23,7 +23,7 @@ defineModule(sim, list(
   timeunit = "year",
   citation = list("citation.bib"),
   documentation = list("README.md"),
-  reqdPkgs = list("data.table", "bit64", "reproducible", "SpaDES.core", "terra", "sf", "bcdata",
+  reqdPkgs = list("data.table", "bit64", "reproducible", "SpaDES.core", "terra", "sf", "bcdata (>= 0.5.3)",
                   "AllenLarocque/integrationSchemas@10e542c34c326820d4dd20d374f117730c82744a (>= 0.5.0)"),
   parameters = bindrows(
     defineParameter("femicUnit", "character", NA_character_, NA, NA,

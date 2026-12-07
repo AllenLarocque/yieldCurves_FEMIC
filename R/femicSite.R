@@ -9,6 +9,18 @@
 
 femicVRILayer <- function() "WHSE_FOREST_VEGETATION.VEG_COMP_LYR_R1_POLY"
 
+# The raster's extent as a polygon in BC Albers (EPSG:3005), for the WFS query. The
+# extent's edges are densified (200 vertices per side) before projecting, so that the
+# projected polygon follows the curved edges of the extent instead of cutting across
+# them between the four corners (which would leave edge cells outside the query).
+femicAOI <- function(rasterToMatch) {
+  e <- terra::ext(rasterToMatch)
+  interval <- min(e$xmax - e$xmin, e$ymax - e$ymin) / 200
+  p <- terra::as.polygons(e, crs = terra::crs(rasterToMatch))
+  p <- terra::densify(p, interval = interval, equalize = TRUE, flat = TRUE)
+  terra::project(p, "EPSG:3005")
+}
+
 # Fetches the VRI polygons intersecting the extent of `rasterToMatch` from the BC WFS,
 # with the two columns used (BEC_ZONE_CODE, SITE_INDEX), as a SpatVector in BC Albers
 # (EPSG:3005). As timberSupply::bcLayer() does, with bcdata::select() so only those
@@ -17,9 +29,7 @@ femicFetchVRI <- function(rasterToMatch) {
   for (p in c("bcdata", "sf"))
     if (!requireNamespace(p, quietly = TRUE))
       stop("yieldCurves_FEMIC: package ", p, " is needed to read the VRI from the BC WFS")
-  aoi <- sf::st_as_sf(terra::project(
-    terra::as.polygons(terra::ext(rasterToMatch), crs = terra::crs(rasterToMatch)),
-    "EPSG:3005"))
+  aoi <- sf::st_as_sf(femicAOI(rasterToMatch))
   q <- bcdata::bcdc_query_geodata(femicVRILayer())
   q <- bcdata::filter(q, bcdata::INTERSECTS(aoi))
   q <- bcdata::select(q, BEC_ZONE_CODE, SITE_INDEX)
@@ -30,13 +40,18 @@ femicFetchVRI <- function(rasterToMatch) {
   terra::vect(v)
 }
 
-# Rasterises VRI polygons to the cells of `rasterToMatch`: each cell takes the
-# polygon that contains its centre (terra::rasterize, touches = FALSE; VRI polygons
-# do not overlap, so for cells of the size used, typically 250 m or less, this is
-# the largest-overlap polygon in all but boundary cells). Cells whose centre is in no
-# polygon get NA. Blank BEC codes are NA; SITE_INDEX <= 0 is NA (no site index).
+# Rasterises VRI polygons to the cells of `rasterToMatch`, each cell taking the polygon
+# with the largest overlap: the polygons are rasterised (by sub-cell centre) on a grid
+# `fact` times finer in each direction (default 5: 25 sub-cells per cell,
+# terra::disagg), and each cell takes the polygon covering most of its sub-cells
+# (terra::aggregate, fun = "modal", on the polygon's row number; sub-cells in no polygon
+# are left out, so a cell partly covered takes the polygon covering it; ties go to the
+# polygon listed first). Both attributes come from that one polygon: BEC_ZONE_CODE and
+# its SITE_INDEX (not a modal value of each), so a cell's BEC zone and site index
+# always belong together. Cells with no polygon on any sub-cell get NA. Blank BEC codes
+# are NA; SITE_INDEX <= 0 is NA (no site index).
 # Returns list(bec = character, siteIndex = numeric), one element per cell.
-femicRasteriseSite <- function(v, rasterToMatch) {
+femicRasteriseSite <- function(v, rasterToMatch, fact = 5L) {
   if (!inherits(v, "SpatVector")) v <- terra::vect(v)
   miss <- setdiff(c("BEC_ZONE_CODE", "SITE_INDEX"), names(v))
   if (length(miss))
@@ -47,8 +62,11 @@ femicRasteriseSite <- function(v, rasterToMatch) {
     return(list(bec = rep(NA_character_, n), siteIndex = rep(NA_real_, n)))
   if (!terra::same.crs(v, tmpl)) v <- terra::project(v, terra::crs(tmpl))
   v$femicRow <- seq_len(nrow(v))
-  idx <- terra::values(terra::rasterize(v, tmpl, field = "femicRow", touches = FALSE),
-                       mat = FALSE)
+  fine <- terra::disagg(tmpl, fact = fact)
+  rowFine <- terra::rasterize(v, fine, field = "femicRow", touches = FALSE)
+  rowCell <- terra::aggregate(rowFine, fact = fact, fun = "modal", na.rm = TRUE)
+  idx <- as.integer(terra::values(rowCell, mat = FALSE))
+  if (length(idx) != n) stop("yieldCurves_FEMIC: site rasterisation changed the cell count")
   bec <- trimws(as.character(v$BEC_ZONE_CODE))
   bec[!is.na(bec) & !nzchar(bec)] <- NA_character_
   si <- suppressWarnings(as.numeric(v$SITE_INDEX))
@@ -82,7 +100,8 @@ femicSiteLayers <- function(pixelGroupMap, vect = NULL, fetch = femicFetchVRI,
   if (!isTRUE(useCache)) return(do.call(femicSiteFromGeometry, args))
   cargs <- c(list(femicSiteFromGeometry), args,
              list(.functionName = "femicSiteLayers", omitArgs = "fetch",
-                  .cacheExtra = c(femicVRILayer(), "BEC_ZONE_CODE", "SITE_INDEX")))
+                  .cacheExtra = c(femicVRILayer(), "BEC_ZONE_CODE", "SITE_INDEX",
+                                  "largest overlap, 5x sub-cells")))
   if (!is.null(cachePath)) cargs$cachePath <- cachePath
   res <- do.call(reproducible::Cache, cargs)
   list(bec = res$bec, siteIndex = res$siteIndex)  # without Cache's attributes
