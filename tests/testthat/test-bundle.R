@@ -89,3 +89,13 @@ test_that("integer64 and double curve IDs (as fread gives for long IDs) give the
   expect_identical(idToCharacter(bit64::as.integer64("4001000001")), "4001000001")
   expect_identical(idToCharacter(c(4001000001, NA)), c("4001000001", NA))
 })
+
+test_that("managed: AUs without a TIPSY curve are named in a message; unused unmanaged points are not needed", {
+  b <- fixtureBundle()
+  expect_message(femicYieldCurves(b, "40", curveSet = "managed", source = fixtureSource),
+                 "1 AU\\(s\\) have no TIPSY.*4001001 \\(40\\|BWBS_SB\\|L\\)")
+  b$points <- b$points[curve_id != "4001000"]   # unmanaged curve of BWBS_AT L, unused under managed
+  yc <- suppressMessages(femicYieldCurves(b, "40", curveSet = "managed", source = fixtureSource))
+  expect_true("40|BWBS_AT|L" %in% yc$curveID)
+  expect_error(femicYieldCurves(b, "40", source = fixtureSource), "4001000")
+})

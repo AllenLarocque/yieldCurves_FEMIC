@@ -135,11 +135,6 @@ femicYieldCurves <- function(bundle, unit, curveSet = c("unmanaged", "managed"),
          paste(unique(au$curveID[duplicated(au$curveID)]), collapse = ", "))
 
   have <- unique(pts$curve_id)
-  noUnmanaged <- !au$unmanaged_curve_id %in% have
-  if (any(noUnmanaged))
-    stop("FEMIC curve_points_table has no points for the unmanaged curve of AU(s) ",
-         paste0(au$au_id[noUnmanaged], " (curve ", au$unmanaged_curve_id[noUnmanaged], ")",
-                collapse = ", "))
   au[, femicCurve := unmanaged_curve_id]
   managedMissing <- character()
   if (curveSet == "managed") {
@@ -152,7 +147,17 @@ femicYieldCurves <- function(bundle, unit, curveSet = c("unmanaged", "managed"),
               "; they keep their unmanaged curve")
     }
     au[!noManaged, femicCurve := managed_curve_id]
+    noTipsy <- !noManaged & au$managed_curve_id == au$unmanaged_curve_id
+    if (any(noTipsy))
+      message("yieldCurves_FEMIC: curveSet = \"managed\": ", sum(noTipsy), " AU(s) have no TIPSY ",
+              "curve in FEMIC (managed_curve_id = unmanaged_curve_id) and keep their VDYP7 curve: ",
+              paste0(au$au_id[noTipsy], " (", au$curveID[noTipsy], ")", collapse = ", "))
   }
+  # the curves used must have points (an unmanaged curve only where it is used)
+  noPoints <- !au$femicCurve %in% have
+  if (any(noPoints))
+    stop("FEMIC curve_points_table has no points for the unmanaged curve of AU(s) ",
+         paste0(au$au_id[noPoints], " (curve ", au$femicCurve[noPoints], ")", collapse = ", "))
 
   if (anyNA(pts$x) || anyNA(pts$y)) stop("FEMIC curve_points_table has NA x or y")
   if (any(abs(pts$x - round(pts$x)) > 1e-9))
@@ -186,14 +191,43 @@ femicYieldCurves <- function(bundle, unit, curveSet = c("unmanaged", "managed"),
   out
 }
 
-# Fetches a unit's bundle with prepInputs(), one call per file, into destinationPath,
-# and returns it normalised (as readFemicBundle()).
-prepFemicBundle <- function(info, destinationPath) {
+# The prepInputs() arguments of each bundle file of a unit, named as femicBundleFiles():
+# list(url, targetFile, destinationPath). The stored file name and folder include the
+# instance repository and the full commit, so a different pin (a bumped commit, another
+# unit) never reads another pin's file, also through reproducible's shared input folder,
+# which keeps files by name.
+femicPrepArgs <- function(info, inputPath) {
   urls <- femicBundleUrls(info)
   f <- femicBundleFiles()
-  normaliseFemicBundle(lapply(stats::setNames(names(f), names(f)), function(nm) {
-    reproducible::prepInputs(url = urls[[nm]], targetFile = f[[nm]],
-                             fun = data.table::fread, destinationPath = destinationPath)
-  }))
+  dest <- file.path(inputPath, "yieldCurves_FEMIC", info$repo, info$commit)
+  lapply(stats::setNames(names(f), names(f)), function(nm) {
+    list(url = urls[[nm]], targetFile = paste(info$repo, info$commit, f[[nm]], sep = "_"),
+         destinationPath = dest)
+  })
 }
 
+# Downloads `url` to `destFile` (through a temporary file, so a failed download leaves
+# nothing) and returns it read with data.table::fread(). The dlFun of prepFemicBundle():
+# reproducible's generic download names the file after the URL, which is the same for
+# every pin.
+femicDownload <- function(url, destFile) {
+  tmp <- paste0(destFile, ".part")
+  on.exit(unlink(tmp), add = TRUE)
+  status <- utils::download.file(url, tmp, mode = "wb", quiet = TRUE)
+  if (!identical(as.integer(status), 0L) || !file.exists(tmp))
+    stop("yieldCurves_FEMIC: download failed: ", url)
+  if (!file.rename(tmp, destFile)) stop("yieldCurves_FEMIC: cannot write ", destFile)
+  data.table::fread(destFile)
+}
+
+# Fetches a unit's bundle with prepInputs(), one call per file (arguments from
+# femicPrepArgs()), under inputPath, and returns it normalised (as readFemicBundle()).
+prepFemicBundle <- function(info, inputPath) {
+  args <- femicPrepArgs(info, inputPath)
+  normaliseFemicBundle(lapply(args, function(a) {
+    fileUrl <- a$url  # read by the quoted dlFun, evaluated with this frame as parent
+    reproducible::prepInputs(url = fileUrl, targetFile = a$targetFile,
+                             fun = data.table::fread, destinationPath = a$destinationPath,
+                             dlFun = quote(femicDownload(fileUrl, file.path(destinationPath, targetFile))))
+  }))
+}

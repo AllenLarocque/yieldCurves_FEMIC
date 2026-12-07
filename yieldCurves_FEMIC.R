@@ -22,7 +22,7 @@ defineModule(sim, list(
   citation = list("citation.bib"),
   documentation = list("README.md"),
   reqdPkgs = list("data.table", "bit64", "reproducible", "SpaDES.core",
-                  "AllenLarocque/integrationSchemas@01338509071db53fe0e07d57b9ca8772f06f9ada (>= 0.4.2)"),
+                  "AllenLarocque/integrationSchemas@10e542c34c326820d4dd20d374f117730c82744a (>= 0.5.0)"),
   parameters = bindrows(
     defineParameter("femicUnit", "character", NA_character_, NA, NA,
                     paste("The FEMIC management unit whose curves are read, e.g. \"40\" for",
@@ -32,8 +32,9 @@ defineModule(sim, list(
     defineParameter("curveSet", "character", "unmanaged", NA, NA,
                     paste("Which curve of each analysis unit to use: \"unmanaged\" (default;",
                           "FEMIC's unmanaged_curve_id, VDYP7 natural stands) or \"managed\"",
-                          "(managed_curve_id, TIPSY, for all stands; an AU whose managed",
-                          "curve has no points keeps its unmanaged curve, with a message)."))
+                          "(managed_curve_id, TIPSY, for all stands; AUs without a TIPSY curve",
+                          "in FEMIC, or whose managed curve has no points, keep their",
+                          "unmanaged curve, with a message naming them)."))
   ),
   inputObjects = bindrows(
   ),
@@ -66,9 +67,11 @@ InitFEMIC <- function(sim) {
   cs <- P(sim)$curveSet
   if (length(cs) != 1L || is.na(cs) || !cs %in% c("unmanaged", "managed"))
     stop("curveSet must be \"unmanaged\" or \"managed\", got ", paste(format(cs), collapse = ", "))
-  units <- readFemicUnits(file.path(modulePath(sim), currentModule(sim), "data", "femicUnits.csv"))
+  ## this module's folder: the module path may hold several folders (moduleDir(), R/moduleDir.R)
+  units <- readFemicUnits(file.path(moduleDir(modulePath(sim), currentModule(sim)), "data",
+                                    "femicUnits.csv"))
   info <- femicUnitInfo(P(sim)$femicUnit, units)
-  bundle <- prepFemicBundle(info, destinationPath = inputPath(sim))
+  bundle <- prepFemicBundle(info, inputPath = inputPath(sim))
   sim$yieldCurves <- femicYieldCurves(bundle, unit = info$unit, curveSet = cs,
                                       source = femicSource(info))
   sim$curveFallbacks <- curveFallbacksFEMIC

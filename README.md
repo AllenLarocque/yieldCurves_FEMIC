@@ -14,10 +14,15 @@ At `init`:
 1. Looks up `femicUnit` in `data/femicUnits.csv` (columns `unit`, `repo`, `commit`: the unit's
    public FEMIC instance repository under `UBC-FRESH` and a pinned commit). An unknown or unset
    unit stops, listing the units known.
-2. Fetches the unit's three bundle tables with `reproducible::prepInputs()`, one call per file
-   (`url` = `https://raw.githubusercontent.com/UBC-FRESH/<repo>/<commit>/data/model_input_bundle/<file>`,
-   `targetFile` = the file, `fun = data.table::fread`, `destinationPath = inputPath(sim)`):
-   `au_table.csv` (one row per analysis unit, AU), `curve_table.csv`, `curve_points_table.csv`.
+2. Fetches the unit's three bundle tables with `reproducible::prepInputs()`, one call per file:
+   `au_table.csv` (one row per analysis unit, AU), `curve_table.csv`, `curve_points_table.csv`, from
+   `url` = `https://raw.githubusercontent.com/UBC-FRESH/<repo>/<commit>/data/model_input_bundle/<file>`,
+   read with `fun = data.table::fread`. Each file is stored as `<repo>_<commit>_<file>` in
+   `file.path(inputPath(sim), "yieldCurves_FEMIC", <repo>, <commit>)`, so a bumped commit or another
+   unit is always downloaded afresh and never reads another pin's file, also through
+   `reproducible`'s shared input folder (which keeps files by name). A small `dlFun`
+   (`femicDownload()`) does the download, because `reproducible`'s generic download names the file
+   after the URL, which is the same for every pin.
 3. Builds `sim$yieldCurves` (below) and sets `sim$curveFallbacks <- curveFallbacksFEMIC`.
 
 ### The yield curves
@@ -40,9 +45,11 @@ One curve per AU, one row per curve and age, ordered by `au_id`, then age; valid
 The curve of an AU is its `unmanaged_curve_id` (VDYP7, natural stands) with
 `curveSet = "unmanaged"` (default), or its `managed_curve_id` (TIPSY) for all stands with
 `curveSet = "managed"`. Where FEMIC has no TIPSY curve for an AU, its `managed_curve_id` is the
-unmanaged curve; where an AU's managed curve has no points, it keeps its unmanaged curve and
-the module says so in a message (the AUs are also in attribute `managedMissing`). An AU
-whose unmanaged curve has no points stops the run.
+unmanaged curve, so under `curveSet = "managed"` those AUs keep their VDYP7 curve, and the module
+names them in a message (in TSA 40, 7 of 30 AUs). Where an AU's managed curve has no points, it
+keeps its unmanaged curve and the module says so in a message (the AUs are also in attribute
+`managedMissing`). An AU whose curve in use has no points stops the run (unmanaged points are
+needed only for the AUs that use them).
 
 FEMIC's points are kept as published, without interpolation: TSA 40's unmanaged curves have
 points at most ages from 1 to 299 (some skip ages; `SWB_SX` L has 45 points up to 300), its
