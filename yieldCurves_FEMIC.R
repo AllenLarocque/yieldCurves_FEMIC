@@ -17,13 +17,13 @@ defineModule(sim, list(
            email = "38874024+AllenLarocque@users.noreply.github.com")
   ),
   childModules = character(0),
-  version = list(yieldCurves_FEMIC = "0.2.0"),
+  version = list(yieldCurves_FEMIC = "0.2.1"),
   spatialExtent = terra::ext(rep(0, 4)),
   timeframe = as.POSIXlt(c(NA, NA)),
   timeunit = "year",
   citation = list("citation.bib"),
   documentation = list("README.md"),
-  reqdPkgs = list("data.table", "bit64", "reproducible", "SpaDES.core", "terra", "sf", "bcdata (>= 0.5.3)",
+  reqdPkgs = list("data.table", "bit64", "reproducible", "SpaDES.core", "terra", "sf", "bcdata (>= 0.5.3)", "digest",
                   "AllenLarocque/integrationSchemas@10e542c34c326820d4dd20d374f117730c82744a (>= 0.5.0)"),
   parameters = bindrows(
     defineParameter("femicUnit", "character", NA_character_, NA, NA,
@@ -36,7 +36,15 @@ defineModule(sim, list(
                           "FEMIC's unmanaged_curve_id, VDYP7 natural stands) or \"managed\"",
                           "(managed_curve_id, TIPSY, for all stands; AUs without a TIPSY curve",
                           "in FEMIC, or whose managed curve has no points, keep their",
-                          "unmanaged curve, with a message naming them)."))
+                          "unmanaged curve, with a message naming them).")),
+    defineParameter("vriTileSize", "numeric", 50000, 0, NA,
+                    paste("Side of the square tiles in which the VRI is read from the BC WFS,",
+                          "in the CRS units of pixelGroupMap (metres when projected), rounded",
+                          "to whole cells. Only tiles holding a non-NA cell of pixelGroupMap",
+                          "are read; each tile is retried on failure and saved under",
+                          "inputPath(sim)/yieldCurves_FEMIC/vriTiles, so a rerun after a failure",
+                          "reads only the missing tiles. Not used when femicSitePolygons is",
+                          "supplied."))
   ),
   inputObjects = bindrows(
     expectsInput("pixelGroupMap", "SpatRaster",
@@ -105,7 +113,8 @@ InitFEMIC <- function(sim) {
                                               "data", "speciesCrosswalk.csv"))
   if (!is.null(sim$cohortData)) checkCrosswalkCovers(sim$cohortData$speciesCode, crosswalk)
   site <- femicSiteLayers(sim$pixelGroupMap, vect = sim$femicSitePolygons,
-                          cachePath = cachePath(sim))
+                          cachePath = cachePath(sim), tileSize = P(sim)$vriTileSize,
+                          tileDir = file.path(inputPath(sim), "yieldCurves_FEMIC", "vriTiles"))
   sim$standClassifier <- makeFemicClassifier(site, crosswalk, info$unit)
   invisible(sim)
 }

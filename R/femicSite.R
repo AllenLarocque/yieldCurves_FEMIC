@@ -21,10 +21,12 @@ femicAOI <- function(rasterToMatch) {
   terra::project(p, "EPSG:3005")
 }
 
-# Fetches the VRI polygons intersecting the extent of `rasterToMatch` from the BC WFS,
-# with the two columns used (BEC_ZONE_CODE, SITE_INDEX), as a SpatVector in BC Albers
+# Fetches the VRI polygons intersecting the extent of `rasterToMatch` (one tile, see
+# femicFetchTiles()) from the BC WFS, with the two columns used (BEC_ZONE_CODE,
+# SITE_INDEX; the WFS always adds id and FEATURE_ID), as a SpatVector in BC Albers
 # (EPSG:3005). As timberSupply::bcLayer() does, with bcdata::select() so only those
-# columns are downloaded. Network access: not called by the tests.
+# columns are downloaded. A tile with no polygon gives an empty SpatVector. Network
+# access: not called by the tests.
 femicFetchVRI <- function(rasterToMatch) {
   for (p in c("bcdata", "sf"))
     if (!requireNamespace(p, quietly = TRUE))
@@ -34,9 +36,9 @@ femicFetchVRI <- function(rasterToMatch) {
   q <- bcdata::filter(q, bcdata::INTERSECTS(aoi))
   q <- bcdata::select(q, BEC_ZONE_CODE, SITE_INDEX)
   v <- bcdata::collect(q)
-  if (nrow(v) == 0L)
-    stop("yieldCurves_FEMIC: no VRI polygon (", femicVRILayer(), ") intersects the ",
-         "extent of pixelGroupMap; the FEMIC classifier needs VRI BEC zones")
+  if (nrow(v) == 0L) return(suppressWarnings(terra::vect(sf::st_sf(BEC_ZONE_CODE = character(0),
+                                                  SITE_INDEX = numeric(0),
+                                                  geometry = sf::st_sfc(crs = 3005)))))
   terra::vect(v)
 }
 
@@ -74,32 +76,153 @@ femicRasteriseSite <- function(v, rasterToMatch, fact = 5L) {
   list(bec = bec[idx], siteIndex = si[idx])
 }
 
+# ---- Tiled WFS fetch -------------------------------------------------------------
+#
+# The VRI over a whole management unit is hundreds of thousands of polygons (TSA 40:
+# 758,018 records, 76 WFS pages); one failed page used to lose the whole download. So
+# the area is fetched in tiles: each tile is retried, and saved to disk when done, so a
+# rerun fetches only the tiles still missing.
+
+# Tiles of the raster geometry `r` that hold at least one cell where `needed` is TRUE:
+# a regular grid aligned to the raster's cells, each tile `tileSize` (in the raster's
+# CRS units, metres for a projected raster) rounded to whole cells, clipped to the
+# raster's extent. Returns a matrix with one row per tile (xmin, xmax, ymin, ymax),
+# ordered by row of tiles from the north-west.
+femicVRITiles <- function(r, needed, tileSize = 50000) {
+  if (length(tileSize) != 1L || is.na(tileSize) || tileSize <= 0)
+    stop("yieldCurves_FEMIC: vriTileSize must be a positive number, got ", format(tileSize))
+  k <- max(1L, as.integer(round(tileSize / max(terra::res(r)))))
+  m <- terra::rast(r)
+  terra::values(m) <- as.integer(needed)
+  agg <- terra::aggregate(m, fact = k, fun = "max", na.rm = TRUE)
+  keep <- which(terra::values(agg, mat = FALSE) %in% 1L)
+  e <- terra::ext(r)
+  out <- t(vapply(keep, function(i) {
+    te <- as.vector(terra::ext(agg, cells = i))
+    c(xmin = max(te[["xmin"]], e$xmin), xmax = min(te[["xmax"]], e$xmax),
+      ymin = max(te[["ymin"]], e$ymin), ymax = min(te[["ymax"]], e$ymax))
+  }, numeric(4)))
+  if (!length(keep)) out <- matrix(numeric(0), ncol = 4,
+                                   dimnames = list(NULL, c("xmin", "xmax", "ymin", "ymax")))
+  out
+}
+
+# The file a tile's VRI polygons are saved in: keyed by the layer, the columns, the
+# tile bounds and the CRS.
+femicTileFile <- function(tileDir, bounds, crs) {
+  key <- paste(femicVRILayer(), "BEC_ZONE_CODE,SITE_INDEX",
+               paste(format(bounds, digits = 15), collapse = ","), crs, sep = "|")
+  file.path(tileDir, paste0("vri_", digest::digest(key, algo = "xxhash64", serialize = FALSE),
+                            ".rds"))
+}
+
+# Fetches the VRI polygons of each tile with `fetch` (called with a values-less raster
+# of the tile's extent), reusing tiles already saved in `tileDir` and saving each new
+# one there (atomically, through a temporary file). A failed fetch is tried again,
+# `retries` attempts in all, waiting `wait`, 2 * `wait`, ... seconds in between; a tile
+# that still fails stops, naming the tile and the number of tiles not yet fetched
+# (a rerun resumes from the saved tiles). Progress goes to message(). Returns the
+# tiles' polygons combined, with polygons that span tiles kept once (by FEATURE_ID,
+# else the WFS id, else geometry and attributes), as a SpatVector.
+femicFetchTiles <- function(r, tiles, fetch, tileDir, retries = 3L, wait = 30) {
+  dir.create(tileDir, recursive = TRUE, showWarnings = FALSE)
+  crs <- terra::crs(r)
+  n <- nrow(tiles)
+  parts <- vector("list", n)
+  nRec <- 0
+  for (i in seq_len(n)) {
+    b <- tiles[i, ]
+    f <- femicTileFile(tileDir, b, crs)
+    label <- sprintf("VRI tile %d/%d (x %s-%s, y %s-%s)", i, n, format(b[["xmin"]]),
+                     format(b[["xmax"]]), format(b[["ymin"]]), format(b[["ymax"]]))
+    if (file.exists(f)) {
+      v <- terra::unwrap(readRDS(f))
+      how <- "from disk"
+    } else {
+      tr <- terra::rast(extent = terra::ext(b[["xmin"]], b[["xmax"]], b[["ymin"]], b[["ymax"]]),
+                        resolution = terra::res(r), crs = crs)
+      v <- NULL
+      err <- NULL
+      for (k in seq_len(retries)) {
+        v <- tryCatch(fetch(tr), error = function(e) { err <<- e; NULL })
+        if (!is.null(v)) break
+        if (k < retries) {
+          message("yieldCurves_FEMIC: ", label, " failed (attempt ", k, " of ", retries, ": ",
+                  conditionMessage(err), "); retrying in ", wait * 2^(k - 1), " s")
+          Sys.sleep(wait * 2^(k - 1))
+        }
+      }
+      if (is.null(v))
+        stop("yieldCurves_FEMIC: ", label, " failed after ", retries, " attempts: ",
+             conditionMessage(err), ". ", n - i + 1L, " of ", n, " tiles remain to fetch; ",
+             i - 1L, " are saved in ", tileDir, ", and a rerun fetches only the missing ones.",
+             call. = FALSE)
+      if (!inherits(v, "SpatVector")) v <- terra::vect(v)
+      keepCols <- intersect(c("FEATURE_ID", "id", "BEC_ZONE_CODE", "SITE_INDEX"), names(v))
+      v <- v[, keepCols]
+      tmp <- tempfile("tile_", tmpdir = tileDir, fileext = ".rds")
+      saveRDS(terra::wrap(v), tmp)
+      file.rename(tmp, f)
+      how <- "fetched"
+    }
+    parts[[i]] <- v
+    nRec <- nRec + nrow(v)
+    message("yieldCurves_FEMIC: ", label, ": ", nrow(v), " records (", how, "); ",
+            i, "/", n, " tiles done, ", nRec, " records so far")
+  }
+  parts <- parts[vapply(parts, function(x) as.numeric(nrow(x)), 1) > 0]
+  if (!length(parts))
+    stop("yieldCurves_FEMIC: no VRI polygon (", femicVRILayer(), ") intersects the ",
+         "cells of pixelGroupMap; the FEMIC classifier needs VRI BEC zones")
+  parts <- lapply(parts, function(v) if (terra::same.crs(v, parts[[1L]])) v
+                  else terra::project(v, terra::crs(parts[[1L]])))
+  cols <- Reduce(intersect, lapply(parts, names))
+  v <- do.call(rbind, lapply(parts, function(x) x[, cols]))
+  key <- if ("FEATURE_ID" %in% cols) as.character(v$FEATURE_ID)
+         else if ("id" %in% cols) as.character(v$id)
+         else paste(terra::geom(v, wkt = TRUE), v$BEC_ZONE_CODE, v$SITE_INDEX)
+  dup <- duplicated(key) & !is.na(key)
+  if (any(dup)) v <- v[!dup, ]
+  message("yieldCurves_FEMIC: VRI: ", nrow(v), " polygons from ", n, " tiles (",
+          sum(dup), " duplicates across tiles dropped)")
+  v
+}
+
 # Site layers of a raster geometry, given as plain values so that the cache key is
-# the geometry (CRS, extent, dimensions), not the pixel-group values.
-femicSiteFromGeometry <- function(crs, extent, nrows, ncols, fetch) {
+# the geometry (CRS, extent, dimensions) and the tiles fetched, not the pixel-group
+# values.
+femicSiteFromGeometry <- function(crs, extent, nrows, ncols, tiles, fetch, tileDir,
+                                  retries = 3L, wait = 30) {
   r <- terra::rast(nrows = nrows, ncols = ncols, extent = terra::ext(extent), crs = crs)
-  femicRasteriseSite(fetch(r), r)
+  femicRasteriseSite(femicFetchTiles(r, tiles, fetch, tileDir, retries, wait), r)
 }
 
 # femicSiteLayers(pixelGroupMap): BEC zone and site index per cell of pixelGroupMap,
 # from the VRI. `vect`: VRI polygons already at hand (SpatVector or sf with
 # BEC_ZONE_CODE and SITE_INDEX); when NULL (default) they are fetched from the BC
-# WFS with `fetch` (femicFetchVRI). The fetch and rasterisation are cached with
-# reproducible::Cache, keyed on the raster's geometry (not its values) and the VRI
-# layer and columns (the fetch function itself is left out of the key), in
-# `cachePath` (default: reproducible's cache path option).
-# Returns list(bec = character, siteIndex = numeric), one element per cell.
+# WFS with `fetch` (femicFetchVRI), in tiles of `tileSize` (femicVRITiles(); only
+# tiles holding a non-NA cell of pixelGroupMap), each retried and saved under
+# `tileDir` (femicFetchTiles()). The fetch and rasterisation are cached with
+# reproducible::Cache, keyed on the raster's geometry and the tiles (not the pixel-group
+# values) and the VRI layer and columns (the fetch function, tile folder and retry
+# settings are left out of the key), in `cachePath` (default: reproducible's cache path
+# option). Returns list(bec = character, siteIndex = numeric), one element per cell.
 femicSiteLayers <- function(pixelGroupMap, vect = NULL, fetch = femicFetchVRI,
-                            useCache = TRUE, cachePath = NULL) {
+                            useCache = TRUE, cachePath = NULL, tileSize = 50000,
+                            tileDir = file.path(tempdir(), "femicVRITiles"),
+                            retries = 3L, wait = 30) {
   if (!inherits(pixelGroupMap, "SpatRaster"))
     stop("yieldCurves_FEMIC: pixelGroupMap must be a SpatRaster, got ", class(pixelGroupMap)[1])
   if (!is.null(vect)) return(femicRasteriseSite(vect, pixelGroupMap))
+  tiles <- femicVRITiles(pixelGroupMap, !is.na(terra::values(pixelGroupMap, mat = FALSE)),
+                         tileSize)
   args <- list(crs = terra::crs(pixelGroupMap), extent = as.vector(terra::ext(pixelGroupMap)),
                nrows = terra::nrow(pixelGroupMap), ncols = terra::ncol(pixelGroupMap),
-               fetch = fetch)
+               tiles = tiles, fetch = fetch, tileDir = tileDir, retries = retries, wait = wait)
   if (!isTRUE(useCache)) return(do.call(femicSiteFromGeometry, args))
   cargs <- c(list(femicSiteFromGeometry), args,
-             list(.functionName = "femicSiteLayers", omitArgs = "fetch",
+             list(.functionName = "femicSiteLayers",
+                  omitArgs = c("fetch", "tileDir", "retries", "wait"),
                   .cacheExtra = c(femicVRILayer(), "BEC_ZONE_CODE", "SITE_INDEX",
                                   "largest overlap, 5x sub-cells")))
   if (!is.null(cachePath)) cargs$cachePath <- cachePath

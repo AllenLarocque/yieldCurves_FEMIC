@@ -147,18 +147,34 @@ environment.
 #### VRI site layers
 
 `femicSiteLayers(pixelGroupMap)` reads `WHSE_FOREST_VEGETATION.VEG_COMP_LYR_R1_POLY` from the BC
-WFS with `bcdata` (polygons intersecting the raster's extent, columns `BEC_ZONE_CODE` and
-`SITE_INDEX` only, via `bcdata::select()`; `bcdata` 0.5.3 or later, as 0.5.2 builds an `INTERSECTS`
-filter the WFS rejects), as `timberSupply::bcLayer()` does. The area of interest is the raster's
-extent with its edges densified before it is projected to BC Albers, so that the projected polygon
-does not cut off edge cells. Each cell takes the polygon with the **largest overlap**: the polygons
+WFS with `bcdata` (polygons intersecting each tile, below; columns `BEC_ZONE_CODE` and
+`SITE_INDEX` only, via `bcdata::select()`, plus the `id` and `FEATURE_ID` the WFS always returns;
+`bcdata` 0.5.3 or later, as 0.5.2 builds an `INTERSECTS` filter the WFS rejects), as
+`timberSupply::bcLayer()` does. Each tile's area of interest is its extent with the edges densified
+before it is projected to BC Albers, so that the projected polygon does not cut off edge cells.
+
+The VRI of a whole unit is large (TSA 40: about 758,000 polygons, 76 WFS pages), and one failed
+page used to lose the whole download. So it is read in **tiles**: a square grid aligned to the
+cells of `pixelGroupMap`, `vriTileSize` on a side (default 50 km, rounded to whole cells), keeping
+only tiles that hold a non-NA cell (`femicVRITiles()`). For each tile (`femicFetchTiles()`):
+
+- a failed query is tried again, 3 attempts in all, waiting 30 s, then 60 s;
+- the result is saved to `inputPath(sim)/yieldCurves_FEMIC/vriTiles/vri_<hash>.rds` (hash of the
+  layer, columns, tile bounds and CRS), written through a temporary file so a failure leaves no
+  partial tile; a saved tile is read from disk instead of the WFS;
+- a tile that fails all attempts stops the run, naming the tile and how many tiles remain; a
+  rerun reads the saved tiles and fetches only the missing ones;
+- progress (tiles done of the total, records) is given in messages.
+
+The tiles' polygons are combined, keeping each polygon that spans several tiles once (by
+`FEATURE_ID`; else by the WFS `id`; else by geometry and attributes), and then rasterised. Each cell takes the polygon with the **largest overlap**: the polygons
 are rasterised on a grid 5 times finer in each direction (`terra::disagg`, 25 sub-cells per cell,
 by sub-cell centre), and the cell takes the polygon covering most of its sub-cells
 (`terra::aggregate(fun = "modal")` on the polygon's row; sub-cells in no polygon are left out, so a
 partly covered cell takes the polygon covering it; ties go to the polygon listed first). The BEC
 zone and the site index both come from that polygon (not a modal value of each), so they always
 belong together. The result (a BEC zone and site index per cell) is cached with `reproducible::Cache` in the simulation's cache path, keyed on the raster's
-geometry (CRS, extent, dimensions) and not on its values. VRI polygons already at hand (e.g. a local
+geometry (CRS, extent, dimensions) and the tiles read, not on its values. VRI polygons already at hand (e.g. a local
 copy) can be given as the input `femicSitePolygons` instead.
 
 #### Species crosswalk
@@ -177,6 +193,7 @@ is there, else at the first classification).
 |---|---|---|
 | `femicUnit` | `NA` | FEMIC unit to read, e.g. `"40"` (TSA 40); must be listed in `data/femicUnits.csv` |
 | `curveSet` | `"unmanaged"` | `"unmanaged"` (VDYP7 natural-stand curves) or `"managed"` (TIPSY curves for all stands) |
+| `vriTileSize` | `50000` | side of the tiles in which the VRI is read from the WFS, in the CRS units of `pixelGroupMap` (metres when projected) |
 
 ## Inputs
 

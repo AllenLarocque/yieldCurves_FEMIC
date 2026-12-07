@@ -34,12 +34,15 @@ test_that("site layers: the fetch is called with the raster geometry, and cached
   }
   cp <- tempfile("cache_")
   withr::local_options(list(reproducible.verbose = -1))
-  s1 <- femicSiteLayers(toyRaster(), fetch = fetch, cachePath = cp)
-  s2 <- femicSiteLayers(toyRaster(vals = 16:1), fetch = fetch, cachePath = cp)  # same geometry
+  s1 <- suppressMessages(femicSiteLayers(toyRaster(), fetch = fetch, cachePath = cp,
+                                         tileDir = tempfile("tiles_")))
+  s2 <- suppressMessages(femicSiteLayers(toyRaster(vals = 16:1), fetch = fetch, cachePath = cp,
+                                         tileDir = tempfile("tiles_")))  # same geometry
   expect_identical(calls$n, 1L)
   expect_identical(s1, s2)
   expect_identical(s1, femicSiteLayers(toyRaster(), vect = toyVRI()))
-  s3 <- femicSiteLayers(toyRaster(), fetch = fetch, useCache = FALSE)
+  s3 <- suppressMessages(femicSiteLayers(toyRaster(), fetch = fetch, useCache = FALSE,
+                                         tileDir = tempfile("tiles_")))
   expect_identical(calls$n, 2L)
   expect_identical(s3, s1)
 })
@@ -88,4 +91,104 @@ test_that("site layers: the WFS area of interest covers the whole raster after p
   expect_true(all(terra::is.related(pts, aoi, "within")))
   corners4 <- terra::project(terra::as.polygons(terra::ext(r), crs = "EPSG:4326"), "EPSG:3005")
   expect_false(all(terra::is.related(pts, corners4, "within")))  # what the densifying fixes
+})
+
+# A fetch serving toyVRI() (with FEATURE_ID) for the tile it is called with, counting
+# calls by tile (its xmin, ymin); `fail(xmin, ymin, attempt)` says when to fail.
+tileServer <- function(fail = function(x, y, attempt) FALSE, featureId = TRUE) {
+  st <- new.env()
+  st$calls <- character(0)
+  fetch <- function(tr) {
+    e <- terra::ext(tr)
+    key <- paste(e$xmin, e$ymin)
+    st$calls <- c(st$calls, key)
+    if (fail(e$xmin, e$ymin, sum(st$calls == key))) stop("There was an issue sending this WFS request")
+    v <- toyVRI()
+    if (featureId) v$FEATURE_ID <- c(101, 102)
+    v[terra::is.related(v, terra::as.polygons(e, crs = "EPSG:3005"), "intersects")]
+  }
+  list(fetch = fetch, st = st)
+}
+
+test_that("tiles: a grid aligned to the cells, only tiles with a non-NA cell", {
+  r <- toyRaster()
+  needed <- rep(TRUE, 16)
+  t4 <- femicVRITiles(r, needed, tileSize = 200)
+  expect_identical(nrow(t4), 4L)
+  expect_equal(unname(t4[1, ]), c(1e6, 1e6 + 200, 1e6 + 200, 1e6 + 400))  # north-west first
+  # only the south-east 2 x 2 cells needed: one tile
+  needed <- rep(FALSE, 16)
+  needed[c(11, 12, 15, 16)] <- TRUE
+  t1 <- femicVRITiles(r, needed, tileSize = 200)
+  expect_equal(unname(t1[1, ]), c(1e6 + 200, 1e6 + 400, 1e6, 1e6 + 200))
+  # tiles are clipped to the raster; tile size is rounded to whole cells
+  t3 <- femicVRITiles(r, rep(TRUE, 16), tileSize = 290)  # 3 cells
+  expect_identical(nrow(t3), 4L)
+  expect_true(all(t3[, "xmax"] <= 1e6 + 400 & t3[, "ymin"] >= 1e6))
+  expect_identical(nrow(femicVRITiles(r, rep(FALSE, 16))), 0L)
+  expect_error(femicVRITiles(r, needed, tileSize = 0), "vriTileSize")
+})
+
+test_that("tiled fetch: same layers as untiled; polygons spanning tiles kept once; NA tiles skipped", {
+  srv <- tileServer()
+  td <- tempfile("tiles_")
+  expect_message(s <- femicSiteLayers(toyRaster(), fetch = srv$fetch, useCache = FALSE,
+                                      tileSize = 200, tileDir = td),
+                 "4/4 tiles done")
+  expect_identical(s, femicSiteLayers(toyRaster(), vect = toyVRI()))
+  expect_length(srv$st$calls, 4L)
+  expect_length(list.files(td, pattern = "[.]rds$"), 4L)
+  msgs <- testthat::capture_messages(
+    femicSiteLayers(toyRaster(), fetch = srv$fetch, useCache = FALSE, tileSize = 200,
+                    tileDir = tempfile("tiles_")))
+  expect_true(any(grepl("VRI: 2 polygons from 4 tiles", msgs)))
+  # without FEATURE_ID, duplicates are found by geometry and attributes
+  srv2 <- tileServer(featureId = FALSE)
+  msgs2 <- testthat::capture_messages(
+    s2 <- femicSiteLayers(toyRaster(), fetch = srv2$fetch, useCache = FALSE, tileSize = 200,
+                          tileDir = tempfile("tiles_")))
+  expect_true(any(grepl("VRI: 2 polygons from 4 tiles", msgs2)))
+  expect_identical(s2, s)
+  # the north-west 2 x 2 cells NA in pixelGroupMap: that tile is not queried
+  vals <- 1:16
+  vals[c(1, 2, 5, 6)] <- NA
+  srv3 <- tileServer()
+  suppressMessages(femicSiteLayers(toyRaster(vals), fetch = srv3$fetch, useCache = FALSE,
+                                   tileSize = 200, tileDir = tempfile("tiles_")))
+  expect_length(srv3$st$calls, 3L)
+  expect_false(paste(1e6, 1e6 + 200) %in% srv3$st$calls)
+})
+
+test_that("tiled fetch: a failed query is retried", {
+  srv <- tileServer(fail = function(x, y, attempt) x == 1e6 + 200 && y == 1e6 && attempt < 3)
+  msgs <- testthat::capture_messages(
+    s <- femicSiteLayers(toyRaster(), fetch = srv$fetch, useCache = FALSE, tileSize = 200,
+                         tileDir = tempfile("tiles_"), wait = 0))
+  expect_identical(sum(grepl("failed \\(attempt [12] of 3.*retrying", msgs)), 2L)
+  expect_identical(s, femicSiteLayers(toyRaster(), vect = toyVRI()))
+})
+
+test_that("tiled fetch: a tile failing every attempt stops naming it; a rerun resumes", {
+  td <- tempfile("tiles_")
+  bad <- tileServer(fail = function(x, y, attempt) x == 1e6 && y == 1e6)  # tile 3 of 4
+  expect_error(suppressMessages(
+    femicSiteLayers(toyRaster(), fetch = bad$fetch, useCache = FALSE, tileSize = 200,
+                    tileDir = td, retries = 2L, wait = 0)),
+    "VRI tile 3/4.*failed after 2 attempts.*issue sending.*2 of 4 tiles remain")
+  expect_length(list.files(td, pattern = "[.]rds$"), 2L)  # tiles 1 and 2 saved
+  expect_length(list.files(td), 2L)  # no partial file left
+  good <- tileServer()
+  msgs <- testthat::capture_messages(
+    s <- femicSiteLayers(toyRaster(), fetch = good$fetch, useCache = FALSE, tileSize = 200,
+                         tileDir = td, wait = 0))
+  expect_identical(good$st$calls, c(paste(1e6, 1e6), paste(1e6 + 200, 1e6)))  # tiles 3, 4 only
+  expect_identical(sum(grepl("from disk", msgs)), 2L)
+  expect_identical(s, femicSiteLayers(toyRaster(), vect = toyVRI()))
+})
+
+test_that("tiled fetch: no polygon in any tile stops", {
+  empty <- function(tr) toyVRI()[0, ]
+  expect_error(suppressMessages(
+    femicSiteLayers(toyRaster(), fetch = empty, useCache = FALSE, tileSize = 200,
+                    tileDir = tempfile("tiles_"))), "no VRI polygon")
 })
