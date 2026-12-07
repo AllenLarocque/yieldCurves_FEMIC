@@ -61,3 +61,56 @@ test_that("prepFemicBundle: a second pin never reads the first pin's files, also
   expect_true(all(ya[age == 1L, volume] == 0))
   expect_true(all(file.exists(file.path(shared, vapply(femicPrepArgs(pinB, "x"), `[[`, "", "targetFile")))))
 })
+
+# Serves the fixture bundle from file:// as the mirror of an origin that is down
+# (a closed loopback port), and runs prepFemicBundle() with or without the remap.
+withDownOrigin <- function(remap, code) {
+  root <- tempfile("mirror_")
+  dir.create(file.path(root, "mirror"), recursive = TRUE)
+  file.copy(file.path(testthat::test_path("fixtures", "tsa40"), femicBundleFiles()),
+            file.path(root, "mirror"))
+  mirror <- normalizePath(file.path(root, "mirror"))
+  realUrls <- femicBundleUrls
+  on.exit(assign("femicBundleUrls", realUrls, envir = globalenv()), add = TRUE)
+  assign("femicBundleUrls", function(info) {
+    f <- femicBundleFiles()
+    stats::setNames(paste0("http://127.0.0.1:9/origin/", f), names(f))
+  }, envir = globalenv())
+  opts <- list(reproducible.cachePath = file.path(root, "cache"), reproducible.useCache = FALSE,
+               reproducible.verbose = -1, reproducible.destinationPathShared = NULL,
+               reproducible.inputPaths = NULL,
+               reproducible.urlRemap = if (remap) function(url, filename) {
+                 if (startsWith(url, "http://127.0.0.1:9/origin/"))
+                   paste0("file://", mirror, "/", basename(url)) else url
+               })
+  withr::with_options(opts, code(file.path(root, "project")))
+}
+
+test_that("femicDownload uses the reproducible.urlRemap mirror when the origin is down", {
+  withDownOrigin(TRUE, function(inputPath) {
+    expect_identical(femicResolveUrl("http://127.0.0.1:9/origin/au_table.csv"),
+                     paste0("file://", normalizePath(file.path(dirname(inputPath), "mirror")),
+                            "/au_table.csv"))
+    b <- suppressMessages(prepFemicBundle(pinA, inputPath))
+    expect_equal(b$points$y, fixtureBundle()$points$y)
+    left <- list.files(file.path(inputPath, "yieldCurves_FEMIC"), recursive = TRUE)
+    expect_false(any(grepl("[.]part$", left)))
+  })
+})
+
+test_that("a failed download names the URL and the download error, and leaves no file", {
+  withDownOrigin(FALSE, function(inputPath) {
+    expect_identical(femicResolveUrl("http://127.0.0.1:9/origin/au_table.csv"),
+                     "http://127.0.0.1:9/origin/au_table.csv")
+    d <- tempfile("dl_"); dir.create(d)
+    expect_error(suppressMessages(femicDownload("http://127.0.0.1:9/origin/au_table.csv",
+                                                file.path(d, "x.csv"))),
+                 "download of http://127.0.0.1:9/origin/au_table.csv failed: .+")
+    expect_length(list.files(d), 0L)
+    # through prepInputs(): the final error is the download's own, not reproducible's re-try error
+    withr::local_envvar(NOT_CRAN = "true")  # reproducible skips instead of failing on CRAN
+    err <- tryCatch(suppressWarnings(suppressMessages(prepFemicBundle(pinA, inputPath))),
+                    error = function(e) conditionMessage(e))
+    expect_match(err, "^yieldCurves_FEMIC: download of http://127.0.0.1:9/origin/au_table.csv failed: .+")
+  })
+})

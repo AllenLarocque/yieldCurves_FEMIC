@@ -206,17 +206,46 @@ femicPrepArgs <- function(info, inputPath) {
   })
 }
 
-# Downloads `url` to `destFile` (through a temporary file, so a failed download leaves
-# nothing) and returns it read with data.table::fread(). The dlFun of prepFemicBundle():
-# reproducible's generic download names the file after the URL, which is the same for
-# every pin.
+# The last failed download's message, re-raised by prepFemicBundle() (see femicDownload()).
+femicState <- new.env(parent = emptyenv())
+
+# The URL prepInputs() downloads `url` from: the `reproducible.urlRemap` mirror when one
+# is configured for it, else `url` itself. prepInputs() resolves the mirror in its own
+# frame and does not hand it to a dlFun, so the same (internal) resolver is called here;
+# without it (another reproducible version) the original URL is used.
+femicResolveUrl <- function(url) {
+  remap <- get0(".remapUrlEarly", envir = asNamespace("reproducible"), inherits = FALSE)
+  if (is.null(remap)) return(url)
+  out <- tryCatch(remap(url, verbose = 0), error = function(e) url)
+  if (is.character(out) && length(out) == 1L && !is.na(out) && nzchar(out)) out else url
+}
+
+# Downloads `url` (or its configured mirror, femicResolveUrl()) to `destFile`, through a
+# unique temporary file in the same folder (a failed or concurrent download leaves no
+# partial destFile), and returns the file read with data.table::fread(). The dlFun of
+# prepFemicBundle(): reproducible's generic download names the file after the URL, which is
+# the same for every pin. A failed download stops naming the URL and the error of
+# download.file(), and also gives that as a message, because reproducible re-tries a failed
+# dlFun in other frames and may report a later, unrelated error.
 femicDownload <- function(url, destFile) {
-  tmp <- paste0(destFile, ".part")
+  src <- femicResolveUrl(url)
+  tmp <- tempfile(paste0(basename(destFile), "."), tmpdir = dirname(destFile), fileext = ".part")
   on.exit(unlink(tmp), add = TRUE)
-  status <- utils::download.file(url, tmp, mode = "wb", quiet = TRUE)
-  if (!identical(as.integer(status), 0L) || !file.exists(tmp))
-    stop("yieldCurves_FEMIC: download failed: ", url)
-  if (!file.rename(tmp, destFile)) stop("yieldCurves_FEMIC: cannot write ", destFile)
+  why <- character()
+  status <- withCallingHandlers(
+    tryCatch(utils::download.file(src, tmp, mode = "wb", quiet = TRUE),
+             error = function(e) { why <<- c(why, conditionMessage(e)); -1L }),
+    warning = function(w) { why <<- c(why, conditionMessage(w)); invokeRestart("muffleWarning") })
+  if (!identical(as.integer(status), 0L) || !file.exists(tmp)) {
+    msg <- paste0("yieldCurves_FEMIC: download of ", src,
+                  if (!identical(src, url)) paste0(" (mirror of ", url, ")"),
+                  " failed: ", if (length(why)) paste(unique(why), collapse = "; ")
+                  else paste("download.file() status", status))
+    message(msg)
+    assign("lastDownloadError", msg, envir = femicState)
+    stop(msg, call. = FALSE)
+  }
+  if (!file.rename(tmp, destFile)) stop("yieldCurves_FEMIC: cannot write ", destFile, call. = FALSE)
   data.table::fread(destFile)
 }
 
@@ -226,8 +255,16 @@ prepFemicBundle <- function(info, inputPath) {
   args <- femicPrepArgs(info, inputPath)
   normaliseFemicBundle(lapply(args, function(a) {
     fileUrl <- a$url  # read by the quoted dlFun, evaluated with this frame as parent
-    reproducible::prepInputs(url = fileUrl, targetFile = a$targetFile,
-                             fun = data.table::fread, destinationPath = a$destinationPath,
-                             dlFun = quote(femicDownload(fileUrl, file.path(destinationPath, targetFile))))
+    femicState$lastDownloadError <- NULL
+    tryCatch(
+      reproducible::prepInputs(url = fileUrl, targetFile = a$targetFile,
+                               fun = data.table::fread, destinationPath = a$destinationPath,
+                               dlFun = quote(femicDownload(fileUrl, file.path(destinationPath, targetFile)))),
+      error = function(e) {
+        # reproducible re-tries a failed dlFun in other frames, and its final error can be
+        # unrelated; report the download's own error instead
+        real <- femicState$lastDownloadError
+        stop(if (is.null(real)) conditionMessage(e) else real, call. = FALSE)
+      })
   }))
 }

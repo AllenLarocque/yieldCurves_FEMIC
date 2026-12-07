@@ -18,11 +18,14 @@ At `init`:
    `au_table.csv` (one row per analysis unit, AU), `curve_table.csv`, `curve_points_table.csv`, from
    `url` = `https://raw.githubusercontent.com/UBC-FRESH/<repo>/<commit>/data/model_input_bundle/<file>`,
    read with `fun = data.table::fread`. Each file is stored as `<repo>_<commit>_<file>` in
-   `file.path(inputPath(sim), "yieldCurves_FEMIC", <repo>, <commit>)`, so a bumped commit or another
-   unit is always downloaded afresh and never reads another pin's file, also through
-   `reproducible`'s shared input folder (which keeps files by name). A small `dlFun`
+   `file.path(inputPath(sim), "yieldCurves_FEMIC", <repo>, <commit>)`, so each pin (unit, repository
+   and commit) has its own files and never reads another pin's, also through `reproducible`'s
+   shared input folder (which keeps files by name). A pin's files already present, in the project
+   or the shared folder, are reused; a pin not yet present is downloaded. A small `dlFun`
    (`femicDownload()`) does the download, because `reproducible`'s generic download names the file
-   after the URL, which is the same for every pin.
+   after the URL, which is the same for every pin. It downloads from the mirror that
+   `reproducible.urlRemap` gives for the URL when one is configured (as `prepInputs()` would),
+   and a failed download stops naming the URL and the download error.
 3. Builds `sim$yieldCurves` (below) and sets `sim$curveFallbacks <- curveFallbacksFEMIC`.
 
 ### The yield curves
