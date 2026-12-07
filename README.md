@@ -4,8 +4,11 @@ A [SpaDES](https://spades.predictiveecology.org) module that provides yield curv
 BC management unit from UBC FRESH Lab's [FEMIC](https://github.com/UBC-FRESH/femic) model-input
 bundle, as the shared `yieldCurves` table of
 [integrationSchemas](https://github.com/AllenLarocque/integrationSchemas)
-(`yieldCurvesColumns()`), and publishes FEMIC's fallback rule for stands whose curve is missing.
-It reads FEMIC's committed tables only; it does not run FEMIC, VDYP7 or TIPSY.
+(`yieldCurvesColumns()`), publishes FEMIC's fallback rule for stands whose curve is missing, and
+publishes a `standClassifier` for
+[standInventory_LandR](https://github.com/AllenLarocque/standInventory_LandR) that puts each LandR
+stand in a FEMIC analysis unit. It reads FEMIC's committed tables only; it does not run FEMIC,
+VDYP7 or TIPSY.
 
 ## What it does
 
@@ -27,6 +30,15 @@ At `init`:
    `reproducible.urlRemap` gives for the URL when one is configured (as `prepInputs()` would),
    and a failed download stops naming the URL and the download error.
 3. Builds `sim$yieldCurves` (below) and sets `sim$curveFallbacks <- curveFallbacksFEMIC`.
+4. Reads the BEC zone and site index of each cell of `pixelGroupMap` from BC's VRI
+   (`femicSiteLayers()`), and sets
+   `sim$standClassifier <- makeFemicClassifier(site, crosswalk, femicUnit)` (below). When
+   `cohortData` is already in the simList, its species are checked against the crosswalk first.
+
+The init event runs at priority 1 (SpaDES' `.first()`), before `standInventory_LandR`'s first
+`build` (priority `inventoryPriority`, default 2) at the start time, and SpaDES runs this
+module's init before `standInventory_LandR`'s because that module expects the `standClassifier`
+created here (module order by object dependency).
 
 ### The yield curves
 
@@ -77,6 +89,76 @@ Only curves of the same unit are candidates. `resolveCurves()` takes the first c
 exists and, with none, its generic curve (reason `generic`); a stratum that is not among the
 unit's AUs, such as `40|BWBS_BL|M`, is resolved and reported that way, never dropped.
 
+### The stand classifier
+
+FEMIC puts a VRI stand in the analysis unit `<BEC zone>_<leading species>` (with
+`+<second species>` for treed-mixed stands) at site-index level L, M or H. The classifier does the
+same for LandR stands, with static site attributes from the VRI and the species from the LandR
+cohorts at each classification, so a stand's unit follows succession and regeneration.
+
+`standClassifier(standInventory, cohortData, pixelGroupMap)` (the contract of
+`standInventory_LandR`) returns the inventory with, for each pixel with a leading species:
+
+| Column | Value | Example |
+|---|---|---|
+| `stratum` | `<BEC>_<speciesCombo>\|<si>` | `BWBS_AT+SW\|M` |
+| `curveID` | `<unit>\|<BEC>_<speciesCombo>\|<si>` | `40\|BWBS_AT+SW\|M` |
+
+and NA in both where `leadingSpecies` is NA. Rows, order and other columns are unchanged;
+`cohortData` and `pixelGroupMap` are not modified.
+
+- **BEC zone**: VRI `BEC_ZONE_CODE` of the polygon containing the cell's centre. Cells in no VRI
+  polygon (or with a blank code) take the most common BEC zone among the current pixels of the
+  unit (ties: first alphabetically), with a message giving their number (repeated only when the
+  number changes).
+- **speciesCombo** (`femicStratum()`): the cohorts' B is summed by VRI species (via the
+  crosswalk); the leading species is the one with the most B (ties: first VRI code). When neither
+  conifers nor broadleaves hold 75 % or more of the stand's B (treed-mixed), the second species
+  by B is appended: `AT+SW`. Stands with no B get NA.
+- **Site-index level** (`femicSiLevel()`), recomputed at each call over the current pixels of
+  each `<BEC>_<speciesCombo>` stratum: L at or below the 35th percentile of VRI `SITE_INDEX`, M at
+  or below the 65th, H above (FEMIC's bands 5–35, 35–65, 65–95 % with open outer bands);
+  percentiles by `stats::quantile(type = 7)`. Pixels with no site index (NA, or 0 in the VRI)
+  take the stratum's median. A stratum whose pixels all lack site index, or all have the same
+  (e.g. a stratum of one pixel), is M.
+
+Strata that are not among the unit's AUs (e.g. `BWBS_BL`) keep their curveID; the curve is found by
+the fallback rule above.
+
+The classifier is built by `makeFemicClassifier()` so that its environment is a new environment
+whose parent is the global environment, holding only the site vectors, the crosswalk, the unit
+and copies of the three helpers it calls: it does not carry the module's or the simList's
+environment.
+
+#### Approximations
+
+| FEMIC | Here | Why |
+|---|---|---|
+| Treed-mixed from BCLCS level 4 (`TM`: crown cover) | neither conifers nor broadleaves ≥ 75 % of the stand's **biomass** | LandR has biomass, not crown cover |
+| Leading and second species from VRI `SPECIES_CD_1/2` (by cover or basal area) | by summed cohort B | species follow LandR succession |
+| SI quantiles over VRI polygons (stand-weighted) | over pixels (pixel-weighted), at each call | the stand unit here is the pixel |
+| Strata outside the units matched to the nearest by a lexical rule | `curveFallbacksFEMIC()` (above) | the shared fallback mechanism |
+
+#### VRI site layers
+
+`femicSiteLayers(pixelGroupMap)` reads `WHSE_FOREST_VEGETATION.VEG_COMP_LYR_R1_POLY` from the BC
+WFS with `bcdata` (polygons intersecting the raster's extent, columns `BEC_ZONE_CODE` and
+`SITE_INDEX` only, via `bcdata::select()`), as `timberSupply::bcLayer()` does, and rasterises them
+to the raster's cells (`terra::rasterize`, cell centres). The result (a BEC zone and site index per
+cell) is cached with `reproducible::Cache` in the simulation's cache path, keyed on the raster's
+geometry (CRS, extent, dimensions) and not on its values. VRI polygons already at hand (e.g. a local
+copy) can be given as the input `femicSitePolygons` instead.
+
+#### Species crosswalk
+
+`data/speciesCrosswalk.csv`: `speciesCode` (LandR), `vriCode` (VRI species code), `type`
+(`conifer` or `broadleaf`). It covers Abie_las BL, Abie_bal BB, Abie_ama BA, Abie_gra BG, Betu_pap EP,
+Lari_lar LT, Lari_occ LW, Pice_eng SE, Pice_eng_gla SX, Pice_gla SW, Pice_mar SB, Pice_sit SS,
+Pinu_alb PA, Pinu_ban PJ, Pinu_con PL, Pinu_mon PW, Pinu_pon PY, Popu_bal AC, Popu_tre AT,
+Popu_tri ACT, Pseu_men FD, Thuj_pli CW, Tsug_het HW, Tsug_mer HM (broadleaves: Betu_pap, Popu_bal,
+Popu_tre, Popu_tri). A LandR species not in it stops the run, naming it (at init when `cohortData`
+is there, else at the first classification).
+
 ## Parameters
 
 | Parameter | Default | Meaning |
@@ -86,7 +168,13 @@ unit's AUs, such as `40|BWBS_BL|M`, is resolved and reported that way, never dro
 
 ## Inputs
 
-None from the simList. The bundle tables are downloaded (see above).
+| Object | Class | Use |
+|---|---|---|
+| `pixelGroupMap` | `SpatRaster` | needed at init: its geometry for the VRI site layers |
+| `cohortData` | `data.table` | optional at init (species checked against the crosswalk); read by the classifier at each call |
+| `femicSitePolygons` | `SpatVector` | optional: VRI polygons with `BEC_ZONE_CODE` and `SITE_INDEX`; when NULL, read from the BC WFS |
+
+The bundle tables are downloaded (see above).
 
 ## Outputs
 
@@ -94,6 +182,7 @@ None from the simList. The bundle tables are downloaded (see above).
 |---|---|---|
 | `yieldCurves` | `data.table` | the unit's curves (see above) |
 | `curveFallbacks` | `function` | `curveFallbacksFEMIC` |
+| `standClassifier` | `function` | the FEMIC stand classifier (`makeFemicClassifier()`) |
 
 ## Units
 
@@ -111,8 +200,13 @@ Open Government Licence – British Columbia (VRI, FADM, SiteProd). FEMIC's code
 The test fixtures in `tests/testthat/fixtures/` are trimmed copies of the TSA 40 tables (see the
 README there).
 
+The BEC zones and site indices come from the Vegetation Resources Inventory (VRI,
+`WHSE_FOREST_VEGETATION.VEG_COMP_LYR_R1_POLY`), BC Ministry of Forests, which contains information
+licensed under the Open Government Licence – British Columbia
+(<https://www2.gov.bc.ca/gov/content/data/open-data/open-government-licence-bc>).
+
 ## Tests
 
-Offline, from the fixtures (`prepInputs()` is not called):
+Offline, from the fixtures and toy polygons (`prepInputs()` and the VRI WFS are not called):
 
 `Rscript -e 'testthat::test_dir("tests/testthat")'`

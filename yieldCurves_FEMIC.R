@@ -6,8 +6,10 @@ defineModule(sim, list(
     "curve_points_table, from the unit's public femic-tsa<NN>-instance repository",
     "at a pinned commit) into the shared yieldCurves table of integrationSchemas",
     "(curveID <unit>|<stratum_code>|<si_level>; net merchantable volume, m3/ha,",
-    "12.5 cm+ utilisation), and publishes the FEMIC fallback rule for missing curves",
-    "as curveFallbacks."
+    "12.5 cm+ utilisation), publishes the FEMIC fallback rule for missing curves",
+    "as curveFallbacks, and a standClassifier for standInventory_LandR that puts each",
+    "LandR stand in a FEMIC analysis unit: BEC zone and site index from BC's VRI",
+    "(static), leading species from the LandR cohorts (each classification)."
   ),
   keywords = c("yield curves", "FEMIC", "VDYP7", "TIPSY", "harvest planning", "British Columbia"),
   authors = c(
@@ -15,13 +17,13 @@ defineModule(sim, list(
            email = "38874024+AllenLarocque@users.noreply.github.com")
   ),
   childModules = character(0),
-  version = list(yieldCurves_FEMIC = "0.1.0"),
+  version = list(yieldCurves_FEMIC = "0.2.0"),
   spatialExtent = terra::ext(rep(0, 4)),
   timeframe = as.POSIXlt(c(NA, NA)),
   timeunit = "year",
   citation = list("citation.bib"),
   documentation = list("README.md"),
-  reqdPkgs = list("data.table", "bit64", "reproducible", "SpaDES.core",
+  reqdPkgs = list("data.table", "bit64", "reproducible", "SpaDES.core", "terra", "sf", "bcdata",
                   "AllenLarocque/integrationSchemas@10e542c34c326820d4dd20d374f117730c82744a (>= 0.5.0)"),
   parameters = bindrows(
     defineParameter("femicUnit", "character", NA_character_, NA, NA,
@@ -37,6 +39,20 @@ defineModule(sim, list(
                           "unmanaged curve, with a message naming them)."))
   ),
   inputObjects = bindrows(
+    expectsInput("pixelGroupMap", "SpatRaster",
+                 desc = paste("LandR pixel groups. Its geometry (CRS, extent, cells) is used at",
+                              "init to read the VRI BEC zone and site index of each cell; the",
+                              "classifier is called with the current map.")),
+    expectsInput("cohortData", "data.table",
+                 desc = paste("LandR cohorts. Optional at init: when present, its species are",
+                              "checked against data/speciesCrosswalk.csv (init stops naming",
+                              "any species missing from it); the classifier reads the current",
+                              "cohorts at each call.")),
+    expectsInput("femicSitePolygons", "SpatVector",
+                 desc = paste("Optional VRI polygons with columns BEC_ZONE_CODE and SITE_INDEX",
+                              "(e.g. a local copy of VEG_COMP_LYR_R1_POLY). When NULL",
+                              "(default), they are read from the BC WFS (bcdata) for the",
+                              "extent of pixelGroupMap, and cached."))
   ),
   outputObjects = bindrows(
     createsOutput("yieldCurves", "data.table",
@@ -48,7 +64,12 @@ defineModule(sim, list(
                   desc = paste("curveFallbacksFEMIC(curveID, available): candidate curves for a",
                                "missing curveID, best first (same stratum at another site-index",
                                "level; same species in another BEC zone; leading species alone),",
-                               "for integrationSchemas::resolveCurves(fallbacks = )."))
+                               "for integrationSchemas::resolveCurves(fallbacks = ).")),
+    createsOutput("standClassifier", "function",
+                  desc = paste("standClassifier(standInventory, cohortData, pixelGroupMap) for",
+                               "standInventory_LandR: fills stratum",
+                               "<BEC>_<speciesCombo>|<si_level> and curveID",
+                               "<unit>|<BEC>_<speciesCombo>|<si_level> (makeFemicClassifier())."))
   )
 ))
 
@@ -75,5 +96,16 @@ InitFEMIC <- function(sim) {
   sim$yieldCurves <- femicYieldCurves(bundle, unit = info$unit, curveSet = cs,
                                       source = femicSource(info))
   sim$curveFallbacks <- curveFallbacksFEMIC
+  ## classifier: init runs at priority 1 (.first()), before standInventory_LandR's first build
+  ## (inventoryPriority, default 2), and the module order puts this module first because
+  ## standInventory_LandR expects the standClassifier created here.
+  if (is.null(sim$pixelGroupMap))
+    stop("yieldCurves_FEMIC: pixelGroupMap is needed at init to read the VRI site layers")
+  crosswalk <- readSpeciesCrosswalk(file.path(moduleDir(modulePath(sim), currentModule(sim)),
+                                              "data", "speciesCrosswalk.csv"))
+  if (!is.null(sim$cohortData)) checkCrosswalkCovers(sim$cohortData$speciesCode, crosswalk)
+  site <- femicSiteLayers(sim$pixelGroupMap, vect = sim$femicSitePolygons,
+                          cachePath = cachePath(sim))
+  sim$standClassifier <- makeFemicClassifier(site, crosswalk, info$unit)
   invisible(sim)
 }
