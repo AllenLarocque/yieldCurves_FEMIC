@@ -109,8 +109,9 @@ femicSiLevel <- function(si) {
 # BEC and site index from `site` (femicSiteLayers()) at the pixel, speciesCombo from
 # femicStratum() of its pixel group, si level by femicSiLevel() over the current
 # pixels of each <BEC>_<speciesCombo> stratum. Pixels with no BEC zone (no VRI
-# polygon) take the most common BEC zone of the unit's site layer (all cells with a
-# zone; ties: first alphabetically; computed once here), with a message giving their
+# polygon) take site$becDefault (femicSiteLayers(): the most common BEC zone over the
+# non-NA cells of pixelGroupMap; for a site list without it, over all cells with a
+# zone; ties: first alphabetically), with a message giving their
 # number (when it changes). Pixels without a leading species get NA.
 #
 # The function's environment is a new environment whose parent is the global
@@ -132,8 +133,17 @@ makeFemicClassifier <- function(site, crosswalk, unit) {
   env$siteIndex <- as.numeric(site$siteIndex)
   env$crosswalk <- crosswalk
   env$unit <- as.character(unit)
-  tab <- table(env$bec[!is.na(env$bec)])
-  env$becDefault <- names(tab)[tab == max(tab)][1L]  # names are sorted: ties go to the first
+  # the zone for cells without one: site$becDefault (femicSiteLayers(): over the non-NA
+  # cells of pixelGroupMap); for a site list without it, over all cells with a zone
+  if (!is.null(site$becDefault)) {
+    env$becDefault <- as.character(site$becDefault)[1L]
+  } else {
+    tab <- table(env$bec[!is.na(env$bec)])
+    env$becDefault <- names(tab)[tab == max(tab)][1L]  # names are sorted: ties go to the first
+  }
+  if (is.na(env$becDefault))
+    stop("yieldCurves_FEMIC: no non-NA cell of pixelGroupMap has a VRI BEC zone; ",
+         "the FEMIC classifier needs them")
   env$becFilledReported <- NA_integer_
   for (h in c("femicStratum", "femicSiLevel", "checkCrosswalkCovers")) {
     fn <- get(h, mode = "function")
@@ -161,7 +171,7 @@ makeFemicClassifier <- function(site, crosswalk, unit) {
       b[fill] <- becDefault
       if (!identical(becFilledReported, sum(fill))) {
         message("yieldCurves_FEMIC: ", sum(fill), " pixel(s) have no VRI BEC zone; ",
-                "given the unit's most common zone in the VRI site layer, ", becDefault)
+                "given the unit's most common zone in the VRI site layer (forest cells), ", becDefault)
         becFilledReported <<- sum(fill)
       }
     }

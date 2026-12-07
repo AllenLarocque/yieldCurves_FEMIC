@@ -109,9 +109,9 @@ and NA in both where `leadingSpecies` is NA. Rows, order and other columns are u
 character `stratum` and `curveID`.
 
 - **BEC zone**: VRI `BEC_ZONE_CODE` of the polygon with the largest overlap with the cell (see
-  below). Cells with no VRI polygon (or a blank code) take the most common BEC zone of the unit's
-  site layer (all cells with a zone; ties: first alphabetically; computed once, when the classifier
-  is made), with a message giving their number (repeated only when the number changes).
+  below). Cells with no VRI polygon (or a blank code) take the most common BEC zone over the
+  non-NA cells of `pixelGroupMap` at init (`becDefault` of `femicSiteLayers()`; ties: first
+  alphabetically), so it does not depend on which VRI tiles were read, with a message giving their number (repeated only when the number changes).
 - **speciesCombo** (`femicStratum()`): the cohorts' B is summed by VRI species (via the
   crosswalk); the leading species is the one with the most B (ties: first VRI code). When neither
   conifers nor broadleaves hold 75 % or more of the stand's B (treed-mixed), the second species
@@ -147,18 +147,49 @@ environment.
 #### VRI site layers
 
 `femicSiteLayers(pixelGroupMap)` reads `WHSE_FOREST_VEGETATION.VEG_COMP_LYR_R1_POLY` from the BC
-WFS with `bcdata` (polygons intersecting the raster's extent, columns `BEC_ZONE_CODE` and
-`SITE_INDEX` only, via `bcdata::select()`; `bcdata` 0.5.3 or later, as 0.5.2 builds an `INTERSECTS`
-filter the WFS rejects), as `timberSupply::bcLayer()` does. The area of interest is the raster's
-extent with its edges densified before it is projected to BC Albers, so that the projected polygon
-does not cut off edge cells. Each cell takes the polygon with the **largest overlap**: the polygons
+WFS with `bcdata` (polygons intersecting each tile, below; columns `BEC_ZONE_CODE` and
+`SITE_INDEX` only, via `bcdata::select()`, plus the `id` and `FEATURE_ID` the WFS always returns;
+`bcdata` 0.5.3 or later, as 0.5.2 builds an `INTERSECTS` filter the WFS rejects), as
+`timberSupply::bcLayer()` does. Each tile's area of interest is its extent with the edges densified
+before it is projected to BC Albers, so that the projected polygon does not cut off edge cells.
+
+The VRI of a whole unit is large (TSA 40: about 758,000 polygons, 76 WFS pages), and one failed
+page used to lose the whole download. So it is read in **tiles**: a square grid aligned to the
+cells of `pixelGroupMap`, `vriTileSize` on a side (default 50 km, rounded to whole cells), keeping
+only tiles that hold a non-NA cell (`femicVRITiles()`). For each tile (`femicFetchTiles()`):
+
+- a failed query, or a result that is not valid (above), is tried again: 3 attempts in all, with
+  waits of 30 s and then 60 s between them;
+- the result is saved to `inputPath(sim)/yieldCurves_FEMIC/vriTiles/vri_<hash>.rds` (hash of the
+  layer, columns, tile bounds and CRS, independent of R's number-formatting options), written
+  through a temporary file so a failure leaves no partial tile; if the file cannot be written, the
+  temporary file is removed, a message says so, and the tile is used in this run but not counted as
+  saved; a saved tile is read from disk instead of the WFS, and a saved file that cannot be read or
+  is not a valid tile is deleted and fetched again (with a message);
+- a tile that fails all attempts stops the run, naming the tile and how many tiles are not saved
+  yet; a rerun reads the saved tiles and fetches only the missing ones;
+- progress (tiles done of the total, records) is given in messages.
+
+Each tile is put in one schema as soon as it is fetched or read (`femicNormaliseTile()`):
+`BEC_ZONE_CODE` (text), `SITE_INDEX` (number), `FEATURE_ID` (number, for ordering), `idKey` (the
+exact text of the original `FEATURE_ID`, for comparing without lossy conversion) and the geometry,
+in BC Albers. A fetched result without the two VRI columns or without a CRS counts as a failed
+attempt; a saved tile that fails these checks is deleted and fetched again. The tiles are then
+combined; a polygon that comes in several tiles is kept once, but only when both its ID (exactly)
+and its geometry (exactly) match, so distinct polygons sharing an ID are kept. The polygons are
+then put in a canonical order (`femicOrderVRI()`): by `FEATURE_ID`, then the exact ID text, then
+a hash of the geometry for polygons whose ID is shared or missing. Because cells whose sub-cells
+tie between two polygons go to the polygon listed first, this order makes the layers the same
+whatever the tile size, the order in which the WFS answered or the column types of a tile.
+Supplied `femicSitePolygons` are put in the same schema and order but never deduplicated (several
+rows may share a `FEATURE_ID`). Each cell takes the polygon with the **largest overlap**: the polygons
 are rasterised on a grid 5 times finer in each direction (`terra::disagg`, 25 sub-cells per cell,
 by sub-cell centre), and the cell takes the polygon covering most of its sub-cells
 (`terra::aggregate(fun = "modal")` on the polygon's row; sub-cells in no polygon are left out, so a
 partly covered cell takes the polygon covering it; ties go to the polygon listed first). The BEC
 zone and the site index both come from that polygon (not a modal value of each), so they always
 belong together. The result (a BEC zone and site index per cell) is cached with `reproducible::Cache` in the simulation's cache path, keyed on the raster's
-geometry (CRS, extent, dimensions) and not on its values. VRI polygons already at hand (e.g. a local
+geometry (CRS, extent, dimensions) and the tiles read, not on its values. VRI polygons already at hand (e.g. a local
 copy) can be given as the input `femicSitePolygons` instead.
 
 #### Species crosswalk
@@ -177,6 +208,7 @@ is there, else at the first classification).
 |---|---|---|
 | `femicUnit` | `NA` | FEMIC unit to read, e.g. `"40"` (TSA 40); must be listed in `data/femicUnits.csv` |
 | `curveSet` | `"unmanaged"` | `"unmanaged"` (VDYP7 natural-stand curves) or `"managed"` (TIPSY curves for all stands) |
+| `vriTileSize` | `50000` | side of the tiles in which the VRI is read from the WFS, in the CRS units of `pixelGroupMap` (metres when projected) |
 
 ## Inputs
 

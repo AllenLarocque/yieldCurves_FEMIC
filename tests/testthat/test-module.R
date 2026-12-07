@@ -21,7 +21,7 @@ test_that("metadata: yieldCurves, curveFallbacks and standClassifier (functions)
   expect_identical(oo$objectClass[oo$objectName == "curveFallbacks"], "function")
   expect_identical(oo$objectClass[oo$objectName == "standClassifier"], "function")
   expect_setequal(md$inputObjects$objectName, c("pixelGroupMap", "cohortData", "femicSitePolygons"))
-  expect_identical(md$version, numeric_version("0.2.0"))
+  expect_identical(md$version, numeric_version("0.2.1"))
 })
 
 test_that("init finds the module's data folder when the module path has several folders", {
