@@ -1,0 +1,13 @@
+test_that("moduleDir() finds the module in a module path with several folders", {
+  root <- tempfile("mp_")
+  a <- file.path(root, "a"); b <- file.path(root, "b")
+  dir.create(file.path(b, "myMod"), recursive = TRUE)
+  dir.create(file.path(a, "other"), recursive = TRUE)
+  file.create(file.path(b, "myMod", "myMod.R"))
+  expect_identical(moduleDir(c(a, b), "myMod"), file.path(b, "myMod"))
+  expect_identical(moduleDir(b, "myMod"), file.path(b, "myMod"))
+  dir.create(file.path(a, "myMod"))
+  file.create(file.path(a, "myMod", "myMod.R"))
+  expect_identical(moduleDir(c(a, b), "myMod"), file.path(a, "myMod"))
+  expect_error(moduleDir(c(a, b), "missing"), "no folder missing/missing.R")
+})
