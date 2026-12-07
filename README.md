@@ -109,9 +109,9 @@ and NA in both where `leadingSpecies` is NA. Rows, order and other columns are u
 character `stratum` and `curveID`.
 
 - **BEC zone**: VRI `BEC_ZONE_CODE` of the polygon with the largest overlap with the cell (see
-  below). Cells with no VRI polygon (or a blank code) take the most common BEC zone of the unit's
-  site layer (all cells with a zone; ties: first alphabetically; computed once, when the classifier
-  is made), with a message giving their number (repeated only when the number changes).
+  below). Cells with no VRI polygon (or a blank code) take the most common BEC zone over the
+  non-NA cells of `pixelGroupMap` at init (`becDefault` of `femicSiteLayers()`; ties: first
+  alphabetically), so it does not depend on which VRI tiles were read, with a message giving their number (repeated only when the number changes).
 - **speciesCombo** (`femicStratum()`): the cohorts' B is summed by VRI species (via the
   crosswalk); the leading species is the one with the most B (ties: first VRI code). When neither
   conifers nor broadleaves hold 75 % or more of the stand's B (treed-mixed), the second species
@@ -158,16 +158,24 @@ page used to lose the whole download. So it is read in **tiles**: a square grid 
 cells of `pixelGroupMap`, `vriTileSize` on a side (default 50 km, rounded to whole cells), keeping
 only tiles that hold a non-NA cell (`femicVRITiles()`). For each tile (`femicFetchTiles()`):
 
-- a failed query is tried again, 3 attempts in all, waiting 30 s, then 60 s;
+- a failed query, or a result that is not polygons with `BEC_ZONE_CODE` and `SITE_INDEX`, is tried
+  again, 3 attempts in all, waiting 30 s, then 60 s;
 - the result is saved to `inputPath(sim)/yieldCurves_FEMIC/vriTiles/vri_<hash>.rds` (hash of the
-  layer, columns, tile bounds and CRS), written through a temporary file so a failure leaves no
-  partial tile; a saved tile is read from disk instead of the WFS;
+  layer, columns, tile bounds and CRS, independent of R's number-formatting options), written
+  through a temporary file so a failure leaves no partial tile; if the file cannot be written, the
+  temporary file is removed, a message says so, and the tile is used in this run but not counted as
+  saved; a saved tile is read from disk instead of the WFS, and a saved file that cannot be read or
+  is not a valid tile is deleted and fetched again (with a message);
 - a tile that fails all attempts stops the run, naming the tile and how many tiles remain; a
   rerun reads the saved tiles and fetches only the missing ones;
 - progress (tiles done of the total, records) is given in messages.
 
-The tiles' polygons are combined, keeping each polygon that spans several tiles once (by
-`FEATURE_ID`; else by the WFS `id`; else by geometry and attributes), and then rasterised. Each cell takes the polygon with the **largest overlap**: the polygons
+The tiles' polygons are combined, keeping each polygon that spans several tiles once, and put in a
+canonical order (`femicCanonicalVRI()`, also applied to `femicSitePolygons`): a polygon's key is
+its `FEATURE_ID` (compared exactly as a number), else its WFS `id`, else its geometry and
+attributes; polygons are ordered by `FEATURE_ID`, then `id`, then geometry. Because cells whose
+sub-cells tie between two polygons go to the polygon listed first, this order makes the layers the
+same whatever the tile size or the order in which the WFS answered. Each cell takes the polygon with the **largest overlap**: the polygons
 are rasterised on a grid 5 times finer in each direction (`terra::disagg`, 25 sub-cells per cell,
 by sub-cell centre), and the cell takes the polygon covering most of its sub-cells
 (`terra::aggregate(fun = "modal")` on the polygon's row; sub-cells in no polygon are left out, so a

@@ -1,7 +1,8 @@
 test_that("site layers: each cell takes its VRI polygon; NA outside any polygon (offline)", {
   r <- toyRaster()
   s <- femicSiteLayers(r, vect = toyVRI())
-  expect_named(s, c("bec", "siteIndex"))
+  expect_named(s, c("bec", "siteIndex", "becDefault"))
+  expect_identical(s$becDefault, "BWBS")  # 8 BWBS, 7 SBS cells
   expect_length(s$bec, 16L)
   expect_type(s$bec, "character")
   expect_type(s$siteIndex, "double")
@@ -71,7 +72,7 @@ test_that("site layers: a cell takes the polygon with the largest overlap, not t
   part <- terra::vect("POLYGON ((0 0, 30 0, 30 100, 0 100, 0 0))", crs = "EPSG:3005")
   part$BEC_ZONE_CODE <- "SBS"
   part$SITE_INDEX <- 18
-  expect_identical(femicSiteLayers(r, vect = part), list(bec = "SBS", siteIndex = 18))
+  expect_identical(femicSiteLayers(r, vect = part), list(bec = "SBS", siteIndex = 18, becDefault = "SBS"))
 })
 
 test_that("site layers: the WFS area of interest covers the whole raster after projection", {
@@ -191,4 +192,143 @@ test_that("tiled fetch: no polygon in any tile stops", {
   expect_error(suppressMessages(
     femicSiteLayers(toyRaster(), fetch = empty, useCache = FALSE, tileSize = 200,
                     tileDir = tempfile("tiles_"))), "no VRI polygon")
+})
+
+# A 1 x 4 raster (100 m cells) and two polygons that tie in cell 3: B covers x 0-240,
+# A x 260-400, so cell 3 has 10 sub-cells of each and 5 in neither.
+tieCase <- function() {
+  r <- terra::rast(nrows = 1, ncols = 4, xmin = 0, xmax = 400, ymin = 0, ymax = 100,
+                   crs = "EPSG:3005", vals = 1:4)
+  v <- terra::vect(c("POLYGON ((260 0, 400 0, 400 100, 260 100, 260 0))",
+                     "POLYGON ((0 0, 240 0, 240 100, 0 100, 0 0))"), crs = "EPSG:3005")
+  v$BEC_ZONE_CODE <- c("SBS", "BWBS")  # A, B
+  v$SITE_INDEX <- c(20, 15)
+  list(r = r, v = v)
+}
+tieServer <- function(v, reverse = FALSE) {
+  function(tr) {
+    x <- v[terra::is.related(v, terra::as.polygons(terra::ext(tr), crs = "EPSG:3005"), "intersects")]
+    if (reverse) x[rev(seq_len(nrow(x)))] else x
+  }
+}
+
+test_that("canonical order: tie cells do not depend on the tiling or the WFS order", {
+  tc <- tieCase()
+  v <- tc$v
+  v$FEATURE_ID <- c(2e15 + 2, 2e15 + 1)  # B has the smaller id: ties go to B
+  ref <- femicSiteLayers(tc$r, vect = v)
+  expect_identical(ref$bec[3], "BWBS")
+  expect_identical(femicSiteLayers(tc$r, vect = v[2:1])$bec, ref$bec)
+  for (ts in c(400, 200, 100)) for (rev in c(FALSE, TRUE)) {
+    s <- suppressMessages(femicSiteLayers(tc$r, fetch = tieServer(v, rev), useCache = FALSE,
+                                          tileSize = ts, tileDir = tempfile("tiles_")))
+    expect_identical(s, ref, info = paste(ts, rev))
+  }
+  # ids >= 1e15 that differ only in the last digit are not taken for duplicates
+  expect_equal(nrow(femicCanonicalVRI(v)), 2)
+  expect_identical(femicCanonicalVRI(v)$BEC_ZONE_CODE, c("BWBS", "SBS"))
+})
+
+test_that("canonical order: a missing FEATURE_ID falls back to the WFS id, then geometry", {
+  tc <- tieCase()
+  v <- tc$v
+  v$FEATURE_ID <- c(NA, 7)
+  v$id <- c("fid-1", "fid-2")
+  both <- rbind(v, v)  # each polygon twice, as from two tiles
+  cv <- femicCanonicalVRI(both)
+  expect_equal(nrow(cv), 2)
+  expect_identical(cv$BEC_ZONE_CODE, c("BWBS", "SBS"))  # FEATURE_ID first, then id
+  v$id <- c(NA, "fid-2")
+  expect_equal(nrow(femicCanonicalVRI(rbind(v, v))), 2)  # by geometry for the first
+})
+
+test_that("becDefault is over non-NA cells, the same tiled or untiled", {
+  # 2 x 4 cells: SBS on column 1, no polygon on column 2 (forest), BWBS on columns 3-4,
+  # which are NA in pixelGroupMap (their tile is skipped when tiled)
+  r <- terra::rast(nrows = 2, ncols = 4, xmin = 0, xmax = 400, ymin = 0, ymax = 200,
+                   crs = "EPSG:3005", vals = c(1, 2, NA, NA, 3, 4, NA, NA))
+  v <- terra::vect(c("POLYGON ((0 0, 100 0, 100 200, 0 200, 0 0))",
+                     "POLYGON ((200 0, 400 0, 400 200, 200 200, 200 0))"), crs = "EPSG:3005")
+  v$BEC_ZONE_CODE <- c("SBS", "BWBS")
+  v$SITE_INDEX <- c(18, 15)
+  v$FEATURE_ID <- c(1, 2)
+  one <- suppressMessages(femicSiteLayers(r, fetch = tieServer(v), useCache = FALSE,
+                                          tileSize = 400, tileDir = tempfile("tiles_")))
+  two <- suppressMessages(femicSiteLayers(r, fetch = tieServer(v), useCache = FALSE,
+                                          tileSize = 200, tileDir = tempfile("tiles_")))
+  expect_identical(one$becDefault, "SBS")
+  expect_identical(two$becDefault, "SBS")
+  expect_identical(femicSiteLayers(r, vect = v)$becDefault, "SBS")
+  expect_identical(one$bec[c(1, 5)], c("SBS", "SBS"))
+  expect_identical(one$bec[c(3, 4)], c("BWBS", "BWBS"))  # BWBS is the zone of most cells
+  # the classifier takes it
+  f <- makeFemicClassifier(two, moduleCrosswalk(), "40")
+  cd <- data.table::data.table(pixelGroup = 1:4, speciesCode = factor("Pinu_con"), age = 40L, B = 5000L)
+  res <- suppressMessages(f(toyInventory(cd, r), cd, r))
+  expect_true(all(startsWith(res$curveID, "40|SBS_PL|")))
+  # no forest cell with a zone: makeFemicClassifier stops
+  expect_error(makeFemicClassifier(list(bec = c("SBS", NA), siteIndex = c(1, 2), becDefault = NA_character_),
+                                   moduleCrosswalk(), "40"), "no non-NA cell")
+})
+
+test_that("an unreadable or invalid saved tile is deleted and fetched again", {
+  td <- tempfile("tiles_")
+  srv <- tileServer()
+  ref <- suppressMessages(femicSiteLayers(toyRaster(), fetch = srv$fetch, useCache = FALSE,
+                                          tileSize = 200, tileDir = td))
+  files <- sort(list.files(td, full.names = TRUE))
+  expect_length(files, 4L)
+  writeLines("not an rds", files[1])                       # unreadable
+  bad <- toyVRI()
+  bad$BEC_ZONE_CODE <- NULL
+  saveRDS(terra::wrap(bad), files[2])                       # readable, lacks a column
+  srv2 <- tileServer()
+  msgs <- testthat::capture_messages(
+    s <- femicSiteLayers(toyRaster(), fetch = srv2$fetch, useCache = FALSE, tileSize = 200,
+                         tileDir = td, wait = 0))
+  expect_identical(sum(grepl("could not be read.*deleting it and fetching the tile again", msgs)), 2L)
+  expect_length(srv2$st$calls, 2L)
+  expect_identical(sum(grepl("from disk", msgs)), 2L)
+  expect_identical(s, ref)
+  expect_length(list.files(td), 4L)
+  # a fetch result without the VRI columns is a failed attempt and is never saved
+  noCols <- function(tr) { x <- toyVRI(); x$SITE_INDEX <- NULL; x }
+  td2 <- tempfile("tiles_")
+  expect_error(suppressMessages(femicSiteLayers(toyRaster(), fetch = noCols, useCache = FALSE,
+                                                tileSize = 200, tileDir = td2, retries = 2L,
+                                                wait = 0)),
+               "VRI tile 1/4.*failed after 2 attempts.*lacks column\\(s\\) SITE_INDEX.*0 are saved")
+  expect_length(list.files(td2), 0L)
+})
+
+test_that("a tile whose file cannot be written is used but not counted as saved", {
+  td <- tempfile("tiles_")
+  dir.create(td)
+  r <- toyRaster()
+  tiles <- femicVRITiles(r, rep(TRUE, 16), tileSize = 200)
+  dir.create(femicTileFile(td, tiles[1, ], terra::crs(r)))  # a folder where tile 1's file goes
+  srv <- tileServer(fail = function(x, y, attempt) x == 1e6 + 200 && y == 1e6 + 200)  # tile 2
+  msgs <- character(0)
+  expect_error(withCallingHandlers(
+    femicSiteLayers(r, fetch = srv$fetch, useCache = FALSE, tileSize = 200, tileDir = td,
+                    retries = 1L, wait = 0),
+    message = function(m) { msgs <<- c(msgs, conditionMessage(m)); invokeRestart("muffleMessage") }),
+    "VRI tile 2/4.*3 of 4 tiles remain to fetch; 0 are saved")
+  expect_true(any(grepl("VRI tile 1/4.*could not be saved", msgs)))
+  expect_true(any(grepl("VRI tile 1/4.*fetched, not saved", msgs)))
+  expect_length(list.files(td, pattern = "^tile_"), 0L)  # no temporary file left
+  # without the failing tile, the run completes with the unsaved tile in memory
+  good <- tileServer()
+  s <- suppressMessages(femicSiteLayers(r, fetch = good$fetch, useCache = FALSE, tileSize = 200,
+                                        tileDir = td, wait = 0))
+  expect_identical(s, femicSiteLayers(r, vect = toyVRI()))
+})
+
+test_that("the tile file name does not depend on R's number formatting options", {
+  b <- c(xmin = 1000000, xmax = 1000100, ymin = 2000000, ymax = 2000100)
+  f0 <- femicTileFile("d", b, "crs")
+  withr::local_options(list(scipen = -9))
+  expect_identical(femicTileFile("d", b, "crs"), f0)
+  withr::local_options(list(scipen = 100))
+  expect_identical(femicTileFile("d", b, "crs"), f0)
 })
