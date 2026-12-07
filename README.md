@@ -158,24 +158,31 @@ page used to lose the whole download. So it is read in **tiles**: a square grid 
 cells of `pixelGroupMap`, `vriTileSize` on a side (default 50 km, rounded to whole cells), keeping
 only tiles that hold a non-NA cell (`femicVRITiles()`). For each tile (`femicFetchTiles()`):
 
-- a failed query, or a result that is not polygons with `BEC_ZONE_CODE` and `SITE_INDEX`, is tried
-  again, 3 attempts in all, waiting 30 s, then 60 s;
+- a failed query, or a result that is not valid (above), is tried again: 3 attempts in all, with
+  waits of 30 s and then 60 s between them;
 - the result is saved to `inputPath(sim)/yieldCurves_FEMIC/vriTiles/vri_<hash>.rds` (hash of the
   layer, columns, tile bounds and CRS, independent of R's number-formatting options), written
   through a temporary file so a failure leaves no partial tile; if the file cannot be written, the
   temporary file is removed, a message says so, and the tile is used in this run but not counted as
   saved; a saved tile is read from disk instead of the WFS, and a saved file that cannot be read or
   is not a valid tile is deleted and fetched again (with a message);
-- a tile that fails all attempts stops the run, naming the tile and how many tiles remain; a
-  rerun reads the saved tiles and fetches only the missing ones;
+- a tile that fails all attempts stops the run, naming the tile and how many tiles are not saved
+  yet; a rerun reads the saved tiles and fetches only the missing ones;
 - progress (tiles done of the total, records) is given in messages.
 
-The tiles' polygons are combined, keeping each polygon that spans several tiles once, and put in a
-canonical order (`femicCanonicalVRI()`, also applied to `femicSitePolygons`): a polygon's key is
-its `FEATURE_ID` (compared exactly as a number), else its WFS `id`, else its geometry and
-attributes; polygons are ordered by `FEATURE_ID`, then `id`, then geometry. Because cells whose
-sub-cells tie between two polygons go to the polygon listed first, this order makes the layers the
-same whatever the tile size or the order in which the WFS answered. Each cell takes the polygon with the **largest overlap**: the polygons
+Each tile is put in one schema as soon as it is fetched or read (`femicNormaliseTile()`):
+`BEC_ZONE_CODE` (text), `SITE_INDEX` (number), `FEATURE_ID` (number, for ordering), `idKey` (the
+exact text of the original `FEATURE_ID`, for comparing without lossy conversion) and the geometry,
+in BC Albers. A fetched result without the two VRI columns or without a CRS counts as a failed
+attempt; a saved tile that fails these checks is deleted and fetched again. The tiles are then
+combined; a polygon that comes in several tiles is kept once, but only when both its ID (exactly)
+and its geometry (exactly) match, so distinct polygons sharing an ID are kept. The polygons are
+then put in a canonical order (`femicOrderVRI()`): by `FEATURE_ID`, then the exact ID text, then
+a hash of the geometry for polygons whose ID is shared or missing. Because cells whose sub-cells
+tie between two polygons go to the polygon listed first, this order makes the layers the same
+whatever the tile size, the order in which the WFS answered or the column types of a tile.
+Supplied `femicSitePolygons` are put in the same schema and order but never deduplicated (several
+rows may share a `FEATURE_ID`). Each cell takes the polygon with the **largest overlap**: the polygons
 are rasterised on a grid 5 times finer in each direction (`terra::disagg`, 25 sub-cells per cell,
 by sub-cell centre), and the cell takes the polygon covering most of its sub-cells
 (`terra::aggregate(fun = "modal")` on the polygon's row; sub-cells in no polygon are left out, so a

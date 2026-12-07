@@ -48,7 +48,7 @@ femicFetchVRI <- function(rasterToMatch) {
 # terra::disagg), and each cell takes the polygon covering most of its sub-cells
 # (terra::aggregate, fun = "modal", on the polygon's row number; sub-cells in no polygon
 # are left out, so a cell partly covered takes the polygon covering it; ties go to the
-# polygon listed first, in femicCanonicalVRI() order). Both attributes come from that one polygon: BEC_ZONE_CODE and
+# polygon listed first, in femicOrderVRI() order). Both attributes come from that one polygon: BEC_ZONE_CODE and
 # its SITE_INDEX (not a modal value of each), so a cell's BEC zone and site index
 # always belong together. Cells with no polygon on any sub-cell get NA. Blank BEC codes
 # are NA; SITE_INDEX <= 0 is NA (no site index).
@@ -62,8 +62,10 @@ femicRasteriseSite <- function(v, rasterToMatch, fact = 5L) {
   n <- terra::ncell(tmpl)
   if (nrow(v) == 0L)
     return(list(bec = rep(NA_character_, n), siteIndex = rep(NA_real_, n)))
-  if (!terra::same.crs(v, tmpl)) v <- terra::project(v, terra::crs(tmpl))
-  v <- femicCanonicalVRI(v)  # ties go to the first polygon: same order however fetched
+  # one schema, then the canonical order: ties go to the first polygon, so the order
+  # must not depend on how the polygons were fetched. Supplied polygons are not
+  # deduplicated (several rows may share a FEATURE_ID).
+  v <- femicOrderVRI(femicNormaliseTile(v, terra::crs(tmpl)))
   v$femicRow <- seq_len(nrow(v))
   fine <- terra::disagg(tmpl, fact = fact)
   rowFine <- terra::rasterize(v, fine, field = "femicRow", touches = FALSE)
@@ -133,43 +135,99 @@ femicCheckTile <- function(v) {
   invisible(TRUE)
 }
 
-# VRI polygons in a canonical form that does not depend on how they were fetched (one
-# query or tiles, in whatever order the WFS answered): each feature kept once, then
-# ordered. A feature's key is its FEATURE_ID (compared as a number, exactly); without
-# one, its WFS id; without either, its geometry (WKT) and attributes. Order: by
-# FEATURE_ID, then id, then that geometry key. femicRasteriseSite() gives tie cells to
-# the polygon listed first, so this order also makes ties independent of the tiling.
-femicCanonicalVRI <- function(v) {
-  n <- nrow(v)
-  if (n == 0L) return(v)
-  fid <- if ("FEATURE_ID" %in% names(v)) as.numeric(v$FEATURE_ID) else rep(NA_real_, n)
-  wid <- if ("id" %in% names(v)) as.character(v$id) else rep(NA_character_, n)
-  wid[!is.na(wid) & !nzchar(wid)] <- NA_character_
-  gk <- rep(NA_character_, n)
-  needG <- is.na(fid) & is.na(wid)
-  if (any(needG))
-    gk[needG] <- paste(terra::geom(v[which(needG)], wkt = TRUE), v$BEC_ZONE_CODE[needG],
-                       v$SITE_INDEX[needG])
-  dup <- logical(n)
-  i1 <- !is.na(fid)
-  dup[i1] <- duplicated(fid[i1])
-  i2 <- !i1 & !is.na(wid)
-  dup[i2] <- duplicated(wid[i2])
-  dup[needG] <- duplicated(gk[needG])
-  keep <- which(!dup)
-  keep <- keep[order(fid[keep], wid[keep], gk[keep], method = "radix", na.last = TRUE)]
-  v[keep]
+# The exact text form of each ID value, for comparing IDs without lossy coercion:
+# numbers by all 17 significant digits (distinct doubles give distinct keys), text as
+# given, integer64 by its own as.character(); prefixed by the kind. NA for NA or blank.
+femicIdKey <- function(x) {
+  n <- length(x)
+  if (is.null(x) || !n) return(rep(NA_character_, n))
+  if (inherits(x, "integer64")) {
+    k <- paste0("i:", as.character(x))
+  } else if (is.numeric(x)) {
+    k <- paste0("n:", sprintf("%.17g", as.numeric(x)))
+  } else {
+    x <- as.character(x)
+    k <- paste0("c:", x)
+    k[!is.na(x) & !nzchar(trimws(x))] <- NA_character_
+  }
+  k[is.na(x)] <- NA_character_
+  k
+}
+
+# VRI polygons in one schema, whatever their source (a WFS tile, a saved tile from an
+# earlier version, or supplied polygons): columns BEC_ZONE_CODE (character),
+# SITE_INDEX (numeric), FEATURE_ID (numeric double, for ordering; NA when absent) and
+# idKey (femicIdKey() of the original FEATURE_ID, kept from an earlier normalisation),
+# in CRS `crs`. Stops (so the caller can refetch) when non-empty polygons have no CRS.
+femicNormaliseTile <- function(v, crs = "EPSG:3005") {
+  femicCheckTile(v)
+  if (nrow(v) == 0L) return(v)
+  if (!nzchar(terra::crs(v))) stop("VRI polygons have no CRS")
+  if (!terra::same.crs(v, crs)) v <- terra::project(v, crs)
+  fid <- if ("FEATURE_ID" %in% names(v)) v$FEATURE_ID else NULL
+  key <- if ("idKey" %in% names(v)) as.character(v$idKey)
+         else if (is.null(fid)) rep(NA_character_, nrow(v)) else femicIdKey(fid)
+  num <- if (is.null(fid)) rep(NA_real_, nrow(v))
+         else if (is.numeric(fid) && !inherits(fid, "integer64")) as.numeric(fid)
+         else suppressWarnings(as.numeric(as.character(fid)))
+  out <- v[, "BEC_ZONE_CODE"]
+  terra::values(out) <- data.frame(BEC_ZONE_CODE = as.character(v$BEC_ZONE_CODE),
+                                   SITE_INDEX = suppressWarnings(as.numeric(v$SITE_INDEX)),
+                                   FEATURE_ID = num, idKey = key, stringsAsFactors = FALSE)
+  out
+}
+
+# An exact key of each polygon's geometry (xxhash64 of its parts, coordinates and holes),
+# for the rows `rows` of `v` (NA elsewhere).
+femicGeomKey <- function(v, rows) {
+  gk <- rep(NA_character_, nrow(v))
+  if (!length(rows)) return(gk)
+  g <- data.table::as.data.table(terra::geom(v[rows]))
+  k <- g[, list(k = digest::digest(list(part, x, y, hole), algo = "xxhash64")), by = "geom"]
+  gk[rows[k$geom]] <- k$k
+  gk
+}
+
+# Rows whose idKey occurs more than once, or is NA: the rows needing a geometry key.
+femicNeedGeom <- function(key) which(is.na(key) | duplicated(key) | duplicated(key, fromLast = TRUE))
+
+# Polygons fetched in overlapping tiles, each kept once: a row is dropped when an
+# earlier row has the same ID (idKey, exact) and the same geometry (exact). Polygons
+# sharing an ID but differing in geometry are all kept. Input: femicNormaliseTile() form.
+femicDedupeTiles <- function(v) {
+  if (nrow(v) == 0L) return(v)
+  key <- v$idKey
+  rows <- femicNeedGeom(key)
+  if (!length(rows)) return(v)
+  gk <- femicGeomKey(v, rows)
+  dup <- logical(nrow(v))
+  dup[rows] <- duplicated(data.frame(key = key[rows], gk = gk[rows]))
+  v[!dup]
+}
+
+# VRI polygons in a canonical order that does not depend on how they were fetched (one
+# query or tiles, in whatever order the WFS answered, whatever the tiles' column
+# types): by FEATURE_ID (numeric), then idKey (exact text of the ID), then geometry key
+# (for rows whose ID is shared or missing). femicRasteriseSite() gives tie cells to the
+# polygon listed first, so this order makes ties independent of the tiling. Nothing is
+# dropped. Input: femicNormaliseTile() form.
+femicOrderVRI <- function(v) {
+  if (nrow(v) <= 1L) return(v)
+  gk <- femicGeomKey(v, femicNeedGeom(v$idKey))
+  v[order(v$FEATURE_ID, v$idKey, gk, method = "radix", na.last = TRUE)]
 }
 
 # Fetches the VRI polygons of each tile with `fetch` (called with a values-less raster
 # of the tile's extent), reusing tiles already saved in `tileDir` and saving each new
-# one there (atomically, through a temporary file). A failed fetch is tried again,
-# `retries` attempts in all, waiting `wait`, 2 * `wait`, ... seconds in between; a tile
-# that still fails stops, naming the tile and the number of tiles not yet fetched
-# (a rerun resumes from the saved tiles). Progress goes to message(). Returns the
-# tiles' polygons combined, with polygons that span tiles kept once (by FEATURE_ID,
-# else the WFS id, else geometry and attributes), as a SpatVector.
-femicFetchTiles <- function(r, tiles, fetch, tileDir, retries = 3L, wait = 30) {
+# one there (atomically, through a temporary file). Every tile is put in one schema and
+# CRS (femicNormaliseTile()) as soon as it is fetched or read; a saved tile that cannot
+# be read or normalised is deleted and fetched again. A failed fetch (or an invalid
+# result) is tried again, `attempts` attempts in all, waiting `wait`, 2 * `wait`, ...
+# seconds in between; a tile that still fails stops, naming the tile and the number of
+# tiles not saved yet (a rerun resumes from the saved tiles). Progress goes to
+# message(). Returns the tiles' polygons combined, polygons repeated across tiles (same
+# ID and geometry) kept once, in femicOrderVRI() order, as a SpatVector.
+femicFetchTiles <- function(r, tiles, fetch, tileDir, attempts = 3L, wait = 30) {
   dir.create(tileDir, recursive = TRUE, showWarnings = FALSE)
   crs <- terra::crs(r)
   n <- nrow(tiles)
@@ -184,9 +242,7 @@ femicFetchTiles <- function(r, tiles, fetch, tileDir, retries = 3L, wait = 30) {
     v <- NULL
     if (file.exists(f) && !dir.exists(f)) {
       v <- tryCatch({
-        x <- terra::unwrap(readRDS(f))
-        femicCheckTile(x)
-        x
+        femicNormaliseTile(terra::unwrap(readRDS(f)))  # stops on an invalid tile, or no CRS
       }, error = function(e) {
         message("yieldCurves_FEMIC: ", label, ": the saved file ", f, " could not be read (",
                 conditionMessage(e), "); deleting it and fetching the tile again")
@@ -202,28 +258,25 @@ femicFetchTiles <- function(r, tiles, fetch, tileDir, retries = 3L, wait = 30) {
       tr <- terra::rast(extent = terra::ext(b[["xmin"]], b[["xmax"]], b[["ymin"]], b[["ymax"]]),
                         resolution = terra::res(r), crs = crs)
       err <- NULL
-      for (k in seq_len(retries)) {
-        # a result without the VRI columns counts as a failed attempt
+      for (k in seq_len(attempts)) {
+        # a result that is not valid VRI polygons (columns, CRS) counts as a failed attempt
         v <- tryCatch({
           x <- fetch(tr)
           if (!inherits(x, "SpatVector")) x <- terra::vect(x)
-          femicCheckTile(x)
-          x
+          femicNormaliseTile(x)
         }, error = function(e) { err <<- e; NULL })
         if (!is.null(v)) break
-        if (k < retries) {
-          message("yieldCurves_FEMIC: ", label, " failed (attempt ", k, " of ", retries, ": ",
+        if (k < attempts) {
+          message("yieldCurves_FEMIC: ", label, " failed (attempt ", k, " of ", attempts, ": ",
                   conditionMessage(err), "); retrying in ", wait * 2^(k - 1), " s")
           Sys.sleep(wait * 2^(k - 1))
         }
       }
       if (is.null(v))
-        stop("yieldCurves_FEMIC: ", label, " failed after ", retries, " attempts: ",
-             conditionMessage(err), ". ", n - i + 1L, " of ", n, " tiles remain to fetch; ",
-             nSaved, " are saved in ", tileDir, ", and a rerun fetches only the missing ones.",
+        stop("yieldCurves_FEMIC: ", label, " failed after ", attempts, " attempts: ",
+             conditionMessage(err), ". ", n - nSaved, " of ", n, " tiles are not saved yet (",
+             nSaved, " saved in ", tileDir, "); a rerun fetches only those.",
              call. = FALSE)
-      keepCols <- intersect(c("FEATURE_ID", "id", "BEC_ZONE_CODE", "SITE_INDEX"), names(v))
-      v <- v[, keepCols]
       tmp <- tempfile("tile_", tmpdir = tileDir, fileext = ".rds")
       saved <- tryCatch({
         saveRDS(terra::wrap(v), tmp)
@@ -252,12 +305,10 @@ femicFetchTiles <- function(r, tiles, fetch, tileDir, retries = 3L, wait = 30) {
   if (!length(parts))
     stop("yieldCurves_FEMIC: no VRI polygon (", femicVRILayer(), ") intersects the ",
          "cells of pixelGroupMap; the FEMIC classifier needs VRI BEC zones")
-  parts <- lapply(parts, function(v) if (terra::same.crs(v, parts[[1L]])) v
-                  else terra::project(v, terra::crs(parts[[1L]])))
-  cols <- Reduce(intersect, lapply(parts, names))
-  v <- do.call(rbind, lapply(parts, function(x) x[, cols]))
+  # all tiles are in femicNormaliseTile() form (same columns and CRS)
+  v <- do.call(rbind, parts)
   nAll <- nrow(v)
-  v <- femicCanonicalVRI(v)
+  v <- femicOrderVRI(femicDedupeTiles(v))
   message("yieldCurves_FEMIC: VRI: ", nrow(v), " polygons from ", n, " tiles (",
           nAll - nrow(v), " duplicates across tiles dropped)")
   v
@@ -267,9 +318,9 @@ femicFetchTiles <- function(r, tiles, fetch, tileDir, retries = 3L, wait = 30) {
 # the geometry (CRS, extent, dimensions) and the tiles fetched, not the pixel-group
 # values.
 femicSiteFromGeometry <- function(crs, extent, nrows, ncols, tiles, fetch, tileDir,
-                                  retries = 3L, wait = 30) {
+                                  attempts = 3L, wait = 30) {
   r <- terra::rast(nrows = nrows, ncols = ncols, extent = terra::ext(extent), crs = crs)
-  femicRasteriseSite(femicFetchTiles(r, tiles, fetch, tileDir, retries, wait), r)
+  femicRasteriseSite(femicFetchTiles(r, tiles, fetch, tileDir, attempts, wait), r)
 }
 
 # femicSiteLayers(pixelGroupMap): BEC zone and site index per cell of pixelGroupMap,
@@ -287,7 +338,7 @@ femicSiteFromGeometry <- function(crs, extent, nrows, ncols, tiles, fetch, tileD
 femicSiteLayers <- function(pixelGroupMap, vect = NULL, fetch = femicFetchVRI,
                             useCache = TRUE, cachePath = NULL, tileSize = 50000,
                             tileDir = file.path(tempdir(), "femicVRITiles"),
-                            retries = 3L, wait = 30) {
+                            attempts = 3L, wait = 30) {
   if (!inherits(pixelGroupMap, "SpatRaster"))
     stop("yieldCurves_FEMIC: pixelGroupMap must be a SpatRaster, got ", class(pixelGroupMap)[1])
   if (!is.null(vect)) return(femicAddBecDefault(femicRasteriseSite(vect, pixelGroupMap),
@@ -295,14 +346,14 @@ femicSiteLayers <- function(pixelGroupMap, vect = NULL, fetch = femicFetchVRI,
   tiles <- femicVRITiles(pixelGroupMap, femicNonNACells(pixelGroupMap), tileSize)
   args <- list(crs = terra::crs(pixelGroupMap), extent = as.vector(terra::ext(pixelGroupMap)),
                nrows = terra::nrow(pixelGroupMap), ncols = terra::ncol(pixelGroupMap),
-               tiles = tiles, fetch = fetch, tileDir = tileDir, retries = retries, wait = wait)
+               tiles = tiles, fetch = fetch, tileDir = tileDir, attempts = attempts, wait = wait)
   if (!isTRUE(useCache))
     return(femicAddBecDefault(do.call(femicSiteFromGeometry, args), pixelGroupMap))
   cargs <- c(list(femicSiteFromGeometry), args,
              list(.functionName = "femicSiteLayers",
-                  omitArgs = c("fetch", "tileDir", "retries", "wait"),
+                  omitArgs = c("fetch", "tileDir", "attempts", "wait"),
                   .cacheExtra = c(femicVRILayer(), "BEC_ZONE_CODE", "SITE_INDEX",
-                                  "largest overlap, 5x sub-cells", "canonical polygon order")))
+                                  "largest overlap, 5x sub-cells", "canonical polygon order v2")))
   if (!is.null(cachePath)) cargs$cachePath <- cachePath
   res <- do.call(reproducible::Cache, cargs)
   # without Cache's attributes

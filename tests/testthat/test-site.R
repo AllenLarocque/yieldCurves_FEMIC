@@ -174,8 +174,8 @@ test_that("tiled fetch: a tile failing every attempt stops naming it; a rerun re
   bad <- tileServer(fail = function(x, y, attempt) x == 1e6 && y == 1e6)  # tile 3 of 4
   expect_error(suppressMessages(
     femicSiteLayers(toyRaster(), fetch = bad$fetch, useCache = FALSE, tileSize = 200,
-                    tileDir = td, retries = 2L, wait = 0)),
-    "VRI tile 3/4.*failed after 2 attempts.*issue sending.*2 of 4 tiles remain")
+                    tileDir = td, attempts = 2L, wait = 0)),
+    "VRI tile 3/4.*failed after 2 attempts.*issue sending.*2 of 4 tiles are not saved yet \\(2 saved")
   expect_length(list.files(td, pattern = "[.]rds$"), 2L)  # tiles 1 and 2 saved
   expect_length(list.files(td), 2L)  # no partial file left
   good <- tileServer()
@@ -224,22 +224,106 @@ test_that("canonical order: tie cells do not depend on the tiling or the WFS ord
                                           tileSize = ts, tileDir = tempfile("tiles_")))
     expect_identical(s, ref, info = paste(ts, rev))
   }
-  # ids >= 1e15 that differ only in the last digit are not taken for duplicates
-  expect_equal(nrow(femicCanonicalVRI(v)), 2)
-  expect_identical(femicCanonicalVRI(v)$BEC_ZONE_CODE, c("BWBS", "SBS"))
+  # ids >= 1e15 that differ only in the last digit stay distinct
+  nv <- femicNormaliseTile(v)
+  expect_identical(nrow(femicDedupeTiles(rbind(nv, nv))), 2)
+  expect_identical(femicOrderVRI(nv)$BEC_ZONE_CODE, c("BWBS", "SBS"))
 })
 
-test_that("canonical order: a missing FEATURE_ID falls back to the WFS id, then geometry", {
+test_that("tile schemas: tiles with other column types and columns give the same layers", {
   tc <- tieCase()
   v <- tc$v
-  v$FEATURE_ID <- c(NA, 7)
-  v$id <- c("fid-1", "fid-2")
-  both <- rbind(v, v)  # each polygon twice, as from two tiles
-  cv <- femicCanonicalVRI(both)
-  expect_equal(nrow(cv), 2)
-  expect_identical(cv$BEC_ZONE_CODE, c("BWBS", "SBS"))  # FEATURE_ID first, then id
-  v$id <- c(NA, "fid-2")
-  expect_equal(nrow(femicCanonicalVRI(rbind(v, v))), 2)  # by geometry for the first
+  v$FEATURE_ID <- c(2, 1)  # B smaller: ties go to B
+  ref <- femicSiteLayers(tc$r, vect = v)
+  # the west tile gives FEATURE_ID as text and an extra id column; the east one numbers
+  mixed <- function(tr) {
+    x <- tieServer(v)(tr)
+    if (terra::ext(tr)$xmin == 0 && terra::ext(tr)$xmax < 400) {
+      x$FEATURE_ID <- as.character(x$FEATURE_ID)
+      x$id <- paste0("fid-", x$FEATURE_ID)
+      x <- x[, c("id", "SITE_INDEX", "FEATURE_ID", "BEC_ZONE_CODE")]
+    }
+    x
+  }
+  for (ts in c(400, 200, 100)) {
+    s <- suppressMessages(femicSiteLayers(tc$r, fetch = mixed, useCache = FALSE, tileSize = ts,
+                                          tileDir = tempfile("tiles_")))
+    expect_identical(s, ref, info = ts)
+  }
+  nt <- femicNormaliseTile(mixed(terra::rast(extent = terra::ext(0, 200, 0, 100), resolution = 100,
+                                           crs = "EPSG:3005")))
+  expect_identical(names(nt), c("BEC_ZONE_CODE", "SITE_INDEX", "FEATURE_ID", "idKey"))
+  expect_type(nt$FEATURE_ID, "double")
+  expect_identical(terra::crs(nt), terra::crs("EPSG:3005"))
+})
+
+test_that("tile overlaps: deduplicated only on the exact ID and geometry", {
+  # text IDs that are one double apart: P1 (x 0-240, in both tiles) and P2 (x 240-400)
+  r <- terra::rast(nrows = 1, ncols = 4, xmin = 0, xmax = 400, ymin = 0, ymax = 100,
+                   crs = "EPSG:3005", vals = 1:4)
+  v <- terra::vect(c("POLYGON ((0 0, 240 0, 240 100, 0 100, 0 0))",
+                     "POLYGON ((240 0, 400 0, 400 100, 240 100, 240 0))"), crs = "EPSG:3005")
+  v$BEC_ZONE_CODE <- c("BWBS", "SBS")
+  v$SITE_INDEX <- c(15, 20)
+  v$FEATURE_ID <- c("9007199254740992", "9007199254740993")
+  msgs <- testthat::capture_messages(
+    s <- femicSiteLayers(r, fetch = tieServer(v), useCache = FALSE, tileSize = 200,
+                         tileDir = tempfile("tiles_")))
+  expect_identical(s$bec, c("BWBS", "BWBS", "SBS", "SBS"))
+  expect_true(any(grepl("VRI: 2 polygons from 2 tiles \\(1 duplicates", msgs)))
+  # the same ID with another geometry (two parts of one feature) is kept
+  nv <- femicNormaliseTile(v)
+  nv$idKey <- "c:1"
+  expect_identical(nrow(femicDedupeTiles(rbind(nv, nv[1]))), 2)
+  expect_identical(nrow(femicDedupeTiles(rbind(nv, nv))), 2)
+})
+
+test_that("supplied polygons are not deduplicated by FEATURE_ID", {
+  r <- terra::rast(nrows = 1, ncols = 2, xmin = 0, xmax = 200, ymin = 0, ymax = 100,
+                   crs = "EPSG:3005", vals = 1:2)
+  v <- terra::vect(c("POLYGON ((0 0, 100 0, 100 100, 0 100, 0 0))",
+                     "POLYGON ((100 0, 200 0, 200 100, 100 100, 100 0))"), crs = "EPSG:3005")
+  v$BEC_ZONE_CODE <- "BWBS"
+  v$SITE_INDEX <- 15
+  v$FEATURE_ID <- 5  # two fragments of one feature
+  s <- femicSiteLayers(r, vect = v)
+  expect_identical(s$bec, c("BWBS", "BWBS"))
+  expect_identical(s$siteIndex, c(15, 15))
+})
+
+test_that("a tile without a CRS: a failed attempt when fetched; deleted and refetched when saved", {
+  noCrs <- function(tr) { x <- toyVRI(); terra::crs(x) <- ""; x }
+  expect_error(suppressMessages(femicSiteLayers(toyRaster(), fetch = noCrs, useCache = FALSE,
+                                                tileSize = 200, tileDir = tempfile("tiles_"),
+                                                attempts = 2L, wait = 0)),
+               "failed after 2 attempts.*no CRS")
+  td <- tempfile("tiles_")
+  srv <- tileServer()
+  ref <- suppressMessages(femicSiteLayers(toyRaster(), fetch = srv$fetch, useCache = FALSE,
+                                          tileSize = 200, tileDir = td))
+  f1 <- sort(list.files(td, full.names = TRUE))[1]
+  x <- terra::unwrap(readRDS(f1))
+  terra::crs(x) <- ""
+  saveRDS(terra::wrap(x), f1)
+  srv2 <- tileServer()
+  msgs <- testthat::capture_messages(
+    s <- femicSiteLayers(toyRaster(), fetch = srv2$fetch, useCache = FALSE, tileSize = 200,
+                         tileDir = td))
+  expect_true(any(grepl("could not be read \\(VRI polygons have no CRS\\); deleting", msgs)))
+  expect_length(srv2$st$calls, 1L)
+  expect_identical(s, ref)
+})
+
+test_that("attempts: the number of tries is `attempts`, with attempts - 1 waits", {
+  srv <- tileServer(fail = function(x, y, attempt) TRUE)
+  msgs <- character(0)
+  expect_error(withCallingHandlers(
+    femicSiteLayers(toyRaster(), fetch = srv$fetch, useCache = FALSE, tileSize = 400,
+                    tileDir = tempfile("tiles_"), attempts = 3L, wait = 0),
+    message = function(m) { msgs <<- c(msgs, conditionMessage(m)); invokeRestart("muffleMessage") }),
+    "failed after 3 attempts")
+  expect_length(srv$st$calls, 3L)
+  expect_identical(sum(grepl("retrying", msgs)), 2L)
 })
 
 test_that("becDefault is over non-NA cells, the same tiled or untiled", {
@@ -295,9 +379,9 @@ test_that("an unreadable or invalid saved tile is deleted and fetched again", {
   noCols <- function(tr) { x <- toyVRI(); x$SITE_INDEX <- NULL; x }
   td2 <- tempfile("tiles_")
   expect_error(suppressMessages(femicSiteLayers(toyRaster(), fetch = noCols, useCache = FALSE,
-                                                tileSize = 200, tileDir = td2, retries = 2L,
+                                                tileSize = 200, tileDir = td2, attempts = 2L,
                                                 wait = 0)),
-               "VRI tile 1/4.*failed after 2 attempts.*lacks column\\(s\\) SITE_INDEX.*0 are saved")
+               "VRI tile 1/4.*failed after 2 attempts.*lacks column\\(s\\) SITE_INDEX.*4 of 4 tiles are not saved yet \\(0 saved")
   expect_length(list.files(td2), 0L)
 })
 
@@ -311,9 +395,9 @@ test_that("a tile whose file cannot be written is used but not counted as saved"
   msgs <- character(0)
   expect_error(withCallingHandlers(
     femicSiteLayers(r, fetch = srv$fetch, useCache = FALSE, tileSize = 200, tileDir = td,
-                    retries = 1L, wait = 0),
+                    attempts = 1L, wait = 0),
     message = function(m) { msgs <<- c(msgs, conditionMessage(m)); invokeRestart("muffleMessage") }),
-    "VRI tile 2/4.*3 of 4 tiles remain to fetch; 0 are saved")
+    "VRI tile 2/4.*4 of 4 tiles are not saved yet \\(0 saved")
   expect_true(any(grepl("VRI tile 1/4.*could not be saved", msgs)))
   expect_true(any(grepl("VRI tile 1/4.*fetched, not saved", msgs)))
   expect_length(list.files(td, pattern = "^tile_"), 0L)  # no temporary file left
