@@ -8,7 +8,7 @@ cohorts <- function(pg, sp, B, age = 50L) {
 test_that("crosswalk: the species named in the plan, with VRI codes and types", {
   cw <- moduleCrosswalk()
   want <- c(Pice_mar = "SB", Popu_tre = "AT", Pinu_con = "PL", Pice_gla = "SW", Abie_las = "BL",
-            Pice_eng_gla = "SX", Pice_eng = "SE", Betu_pap = "EP", Popu_bal = "AC",
+            Pice_eng_gla = "SX", Pice_eng = "SX", Betu_pap = "EP", Popu_bal = "AC",
             Lari_lar = "LT", Pseu_men = "FD", Thuj_pli = "CW", Tsug_het = "HW", Pinu_ban = "PJ")
   expect_identical(cw$vriCode[match(names(want), cw$speciesCode)], unname(want))
   expect_setequal(cw[type == "broadleaf", speciesCode],

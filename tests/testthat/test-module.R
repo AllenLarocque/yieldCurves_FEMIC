@@ -21,7 +21,7 @@ test_that("metadata: yieldCurves, curveFallbacks and standClassifier (functions)
   expect_identical(oo$objectClass[oo$objectName == "curveFallbacks"], "function")
   expect_identical(oo$objectClass[oo$objectName == "standClassifier"], "function")
   expect_setequal(md$inputObjects$objectName, c("pixelGroupMap", "cohortData", "femicSitePolygons"))
-  expect_identical(md$version, numeric_version("0.2.1"))
+  expect_identical(md$version, numeric_version("0.2.2"))
 })
 
 test_that("init finds the module's data folder when the module path has several folders", {
@@ -80,4 +80,36 @@ test_that("init stops naming a cohortData species missing from the crosswalk (of
                "Fake_sp")
   expect_error(suppressMessages(spades(offlineSim(list(femicSitePolygons = toyVRI())), debug = FALSE)),
                "pixelGroupMap")
+})
+
+test_that("init publishes the zone-first fallbacks and warns about AUs the crosswalk cannot give (offline)", {
+  withr::local_options(list(reproducible.verbose = -1, reproducible.useCache = FALSE,
+                            reproducible.destinationPathShared = NULL))
+  r <- toyRaster(rep(1:2, 8))
+  cd <- data.table::data.table(pixelGroup = 1:2, speciesCode = factor(c("Popu_tre", "Pinu_con")),
+                               age = 40L, B = 5000L)
+  objs <- list(pixelGroupMap = r, cohortData = cd, femicSitePolygons = toyVRI())
+  ## the fixture's AUs can all be given: no such warning, and no memory-leak warning
+  w <- character()
+  sim <- withCallingHandlers(suppressMessages(spades(offlineSim(objs), debug = FALSE)),
+                             warning = function(x) { w <<- c(w, conditionMessage(x)); invokeRestart("muffleWarning") })
+  expect_false(any(grepl("no LandR species maps to|memory leak", w)))
+  expect_true(is.function(sim$curveFallbacks))
+  expect_identical(names(formals(sim$curveFallbacks)), c("curveID", "available"))
+  expect_identical(environment(sim$curveFallbacks), globalenv())
+  expect_identical(as.character(sim$curveFallbacks("40|ESSF_BL|M", c("40|ESSF_SW|M", "40|BWBS_SB|M"))),
+                   c("40|ESSF_BL|L", "40|ESSF_BL|H", "40|ESSF_SW|M"))
+  ## a crosswalk that cannot give SW (a copy of the module without Pice_gla): init warns, naming
+  ## the SW AUs (the bundle's tables are not edited)
+  mp <- tempfile("modules_")
+  dest <- file.path(mp, "yieldCurves_FEMIC")
+  dir.create(dest, recursive = TRUE)
+  file.copy(file.path(moduleRoot(), c("yieldCurves_FEMIC.R", "R", "data")), dest, recursive = TRUE)
+  cwf <- file.path(dest, "data", "speciesCrosswalk.csv")
+  cw <- data.table::fread(cwf)
+  data.table::fwrite(cw[speciesCode != "Pice_gla"], cwf)
+  s2 <- offlineSim(objs)
+  SpaDES.core::modulePath(s2) <- mp
+  expect_warning(suppressMessages(spades(s2, debug = FALSE)),
+                 "AU\\(s\\) of unit 40 have species codes that no LandR species maps to.*BWBS_SW\\|L; SW")
 })

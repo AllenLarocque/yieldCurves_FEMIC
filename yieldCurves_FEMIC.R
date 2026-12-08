@@ -6,7 +6,7 @@ defineModule(sim, list(
     "curve_points_table, from the unit's public femic-tsa<NN>-instance repository",
     "at a pinned commit) into the shared yieldCurves table of integrationSchemas",
     "(curveID <unit>|<stratum_code>|<si_level>; net merchantable volume, m3/ha,",
-    "12.5 cm+ utilisation), publishes the FEMIC fallback rule for missing curves",
+    "12.5 cm+ utilisation), publishes a zone-first fallback rule for missing curves",
     "as curveFallbacks, and a standClassifier for standInventory_LandR that puts each",
     "LandR stand in a FEMIC analysis unit: BEC zone and site index from BC's VRI",
     "(static), leading species from the LandR cohorts (each classification)."
@@ -17,7 +17,7 @@ defineModule(sim, list(
            email = "38874024+AllenLarocque@users.noreply.github.com")
   ),
   childModules = character(0),
-  version = list(yieldCurves_FEMIC = "0.2.1"),
+  version = list(yieldCurves_FEMIC = "0.2.2"),
   spatialExtent = terra::ext(rep(0, 4)),
   timeframe = as.POSIXlt(c(NA, NA)),
   timeunit = "year",
@@ -69,9 +69,12 @@ defineModule(sim, list(
                                "and age, curveID <unit>|<stratum_code>|<si_level>, volume =",
                                "FEMIC net merchantable volume (m3/ha), ordered by AU then age.")),
     createsOutput("curveFallbacks", "function",
-                  desc = paste("curveFallbacksFEMIC(curveID, available): candidate curves for a",
-                               "missing curveID, best first (same stratum at another site-index",
-                               "level; same species in another BEC zone; leading species alone),",
+                  desc = paste("function(curveID, available) (makeCurveFallbacksFEMIC():",
+                               "curveFallbacksFEMIC() with the module's crosswalk): candidate",
+                               "curves for a missing curveID, best first, zone first (same stratum",
+                               "at another site-index level; in the same zone the leading species",
+                               "alone, then the same genus, then the same species group; then the",
+                               "species combination, then the leading species, in another zone),",
                                "for integrationSchemas::resolveCurves(fallbacks = ).")),
     createsOutput("standClassifier", "function",
                   desc = paste("standClassifier(standInventory, cohortData, pixelGroupMap) for",
@@ -103,14 +106,22 @@ InitFEMIC <- function(sim) {
   bundle <- prepFemicBundle(info, inputPath = inputPath(sim))
   sim$yieldCurves <- femicYieldCurves(bundle, unit = info$unit, curveSet = cs,
                                       source = femicSource(info))
-  sim$curveFallbacks <- curveFallbacksFEMIC
+  crosswalk <- readSpeciesCrosswalk(file.path(moduleDir(modulePath(sim), currentModule(sim)),
+                                              "data", "speciesCrosswalk.csv"))
+  sim$curveFallbacks <- makeCurveFallbacksFEMIC(crosswalk)
+  ## AUs whose species codes no LandR species maps to: no stand is ever classed into them
+  bad <- femicUnproducibleAUs(bundle, crosswalk)
+  if (nrow(bad))
+    warning("yieldCurves_FEMIC: ", nrow(bad), " AU(s) of unit ", info$unit, " have species codes ",
+            "that no LandR species maps to in data/speciesCrosswalk.csv, so no stand can be given ",
+            "their curve exactly (only as a fallback): ",
+            paste0(bad$au_id, " (", bad$stratum_code, "|", bad$si_level, "; ", bad$codes, ")",
+                   collapse = ", "), call. = FALSE)
   ## classifier: init runs at priority 1 (.first()), before standInventory_LandR's first build
   ## (inventoryPriority, default 2), and the module order puts this module first because
   ## standInventory_LandR expects the standClassifier created here.
   if (is.null(sim$pixelGroupMap))
     stop("yieldCurves_FEMIC: pixelGroupMap is needed at init to read the VRI site layers")
-  crosswalk <- readSpeciesCrosswalk(file.path(moduleDir(modulePath(sim), currentModule(sim)),
-                                              "data", "speciesCrosswalk.csv"))
   if (!is.null(sim$cohortData)) checkCrosswalkCovers(sim$cohortData$speciesCode, crosswalk)
   site <- femicSiteLayers(sim$pixelGroupMap, vect = sim$femicSitePolygons,
                           cachePath = cachePath(sim), tileSize = P(sim)$vriTileSize,
