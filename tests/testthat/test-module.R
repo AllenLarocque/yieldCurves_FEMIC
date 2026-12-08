@@ -36,17 +36,11 @@ test_that("init finds the module's data folder when the module path has several 
   expect_error(spades(sim, debug = FALSE), "\\(40\\).*got 99")
 })
 
-# A simulation whose bundle files are already in inputPath (no download) and whose VRI
+# A simulation whose bundle files (the fixture) are already in a temporary inputPath
+# (fixtureInputPath(), helper-isolation.R: no download, no shared folder) and whose VRI
 # polygons are supplied (no WFS query): init runs offline.
 offlineSim <- function(objects) {
-  inp <- tempfile("in_")
-  units <- readFemicUnits(file.path(moduleRoot(), "data", "femicUnits.csv"))
-  args <- femicPrepArgs(femicUnitInfo("40", units), inp)
-  for (nm in names(args)) {
-    dir.create(args[[nm]]$destinationPath, recursive = TRUE, showWarnings = FALSE)
-    file.copy(file.path(testthat::test_path("fixtures", "tsa40"), femicBundleFiles()[[nm]]),
-              file.path(args[[nm]]$destinationPath, args[[nm]]$targetFile))
-  }
+  inp <- fixtureInputPath("40")
   simInit(times = list(start = 1, end = 1), modules = "yieldCurves_FEMIC",
           params = list(yieldCurves_FEMIC = list(femicUnit = "40"), .globals = list(verbose = FALSE)),
           paths = list(modulePath = moduleParent(), inputPath = inp, outputPath = tempfile("out_"),
@@ -55,8 +49,7 @@ offlineSim <- function(objects) {
 }
 
 test_that("init sets standClassifier from the VRI site layers; it classifies stands (offline)", {
-  withr::local_options(list(reproducible.verbose = -1, reproducible.useCache = FALSE,
-                            reproducible.destinationPathShared = NULL))
+  withr::local_options(list(reproducible.verbose = -1, reproducible.useCache = FALSE))
   r <- toyRaster(rep(1:2, 8))
   cd <- data.table::data.table(pixelGroup = 1:2, speciesCode = factor(c("Popu_tre", "Pinu_con")),
                                age = 40L, B = 5000L)
@@ -64,15 +57,15 @@ test_that("init sets standClassifier from the VRI site layers; it classifies sta
                                                  femicSitePolygons = toyVRI())), debug = FALSE))
   expect_true(is.function(sim$standClassifier))
   expect_identical(parent.env(environment(sim$standClassifier)), globalenv())
-  expect_true(nrow(sim$yieldCurves) > 0L)
+  ## the fixture's 10 AUs, not the full 30-AU bundle
+  expect_identical(data.table::uniqueN(sim$yieldCurves$curveID), 10L)
   res <- suppressMessages(
     expectMeetsClassifierContract(sim$standClassifier, toyInventory(cd, r), cd, r))
   expect_true(all(grepl("^40\\|(BWBS|SBS)_(AT|PL)\\|[LMH]$", res$curveID)))
 })
 
 test_that("init stops naming a cohortData species missing from the crosswalk (offline)", {
-  withr::local_options(list(reproducible.verbose = -1, reproducible.useCache = FALSE,
-                            reproducible.destinationPathShared = NULL))
+  withr::local_options(list(reproducible.verbose = -1, reproducible.useCache = FALSE))
   r <- toyRaster(rep(1L, 16))
   cd <- data.table::data.table(pixelGroup = 1L, speciesCode = factor("Fake_sp"), age = 40L, B = 1L)
   expect_error(suppressMessages(spades(offlineSim(list(pixelGroupMap = r, cohortData = cd,
@@ -83,8 +76,7 @@ test_that("init stops naming a cohortData species missing from the crosswalk (of
 })
 
 test_that("init publishes the zone-first fallbacks and warns about AUs the crosswalk cannot give (offline)", {
-  withr::local_options(list(reproducible.verbose = -1, reproducible.useCache = FALSE,
-                            reproducible.destinationPathShared = NULL))
+  withr::local_options(list(reproducible.verbose = -1, reproducible.useCache = FALSE))
   r <- toyRaster(rep(1:2, 8))
   cd <- data.table::data.table(pixelGroup = 1:2, speciesCode = factor(c("Popu_tre", "Pinu_con")),
                                age = 40L, B = 5000L)
@@ -110,6 +102,25 @@ test_that("init publishes the zone-first fallbacks and warns about AUs the cross
   data.table::fwrite(cw[speciesCode != "Pice_gla"], cwf)
   s2 <- offlineSim(objs)
   SpaDES.core::modulePath(s2) <- mp
+  ## the fixture's SW AUs: BWBS_SW L, M, ESSF_SW M and BWBS_AT+SW L, M, H
   expect_warning(suppressMessages(spades(s2, debug = FALSE)),
-                 "AU\\(s\\) of unit 40 have species codes that no LandR species maps to.*BWBS_SW\\|L; SW")
+                 "6 AU\\(s\\) of unit 40 have species codes that no LandR species maps to.*BWBS_SW\\|L; SW")
+})
+
+test_that("tests are isolated: no shared input folder, temporary cache, no URL fetched", {
+  expect_null(getOption("reproducible.inputPaths"))
+  expect_null(getOption("reproducible.destinationPathShared"))
+  expect_true(startsWith(normalizePath(getOption("reproducible.cachePath"), mustWork = FALSE),
+                         normalizePath(tempdir())))
+  expect_true(startsWith(normalizePath(getOption("reproducible.tempPath"), mustWork = FALSE),
+                         normalizePath(tempdir())))
+  remap <- getOption("reproducible.urlRemap")
+  expect_true(is.function(remap))
+  units <- readFemicUnits(file.path(moduleRoot(), "data", "femicUnits.csv"))
+  u <- femicBundleUrls(femicUnitInfo("40", units))
+  expect_true(all(startsWith(vapply(u, remap, ""), "file://")))
+  expect_true(all(file.exists(sub("^file://", "", vapply(u, remap, "")))))
+  expect_identical(remap("https://example.org/x.csv"), "http://127.0.0.1:9/blocked/x.csv")
+  ## femicDownload() follows the remap, as prepInputs() would
+  expect_identical(femicResolveUrl(u[["au"]]), remap(u[["au"]]))
 })
